@@ -8,6 +8,7 @@ A monorepo of single-file browser games. Play them at **https://jchandra74.githu
 |---|---|---|
 | [Iron Comet](https://jchandra74.github.io/claude_play/games/iron-comet/) | `games/iron-comet/` | 8-bit rooftop brawler on a runaway train, inspired by the ZX Spectrum classic Stop the Express. Procedural pixel sprites, chiptune soundtrack, four stages and a boss. Landscape with an on-screen d-pad on phones; keyboard on desktop. |
 | [The Lantern Keeper](https://jchandra74.github.io/claude_play/games/lantern-keeper/hd2d/) | `games/lantern-keeper/hd2d/` | Comedic HD-2D JRPG demo (three.js diorama, pixel-art sprites), turn-based Break & Boost battles and a drag d-pad. Best in landscape on a phone; keyboard on desktop. The original 2D canvas version is still at [`games/lantern-keeper/`](https://jchandra74.github.io/claude_play/games/lantern-keeper/). |
+| [Swash](https://jchandra74.github.io/claude_play/games/swash/) | `games/swash/` | Pixel-art beach arcade game: a hooded plover leads three chicks down to the waterline for food and back before the next wave, as a storm builds over five tides. Simulated surf, wet sand and footprints, all synthesised audio. Keyboard on desktop; touch stick and two buttons in landscape on phones. |
 | [Neon Breaker](https://jchandra74.github.io/claude_play/games/neon-breaker/) | `games/neon-breaker/` | Synthwave brick-breaker with bosses, power-ups, combos and a live-synthesised soundtrack. Mouse, keyboard or touch. |
 
 ## Layout

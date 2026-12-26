@@ -1,0 +1,1301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0d0b12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Swash</title>
+<style>
+  :root { --sat: env(safe-area-inset-top, 0px); --sar: env(safe-area-inset-right, 0px); --sab: env(safe-area-inset-bottom, 0px); --sal: env(safe-area-inset-left, 0px); }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0d0b12;
+    touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent; overscroll-behavior: none;
+  }
+  #screen { position: fixed; image-rendering: pixelated; image-rendering: crisp-edges; display: block; }
+  /* Touch layer: floating stick on the left, two buttons on the right. All graphics are tiny pixel canvases. */
+  #touch { position: fixed; inset: 0; pointer-events: none; display: none; z-index: 2; }
+  #touch.on { display: block; }
+  #touch canvas { position: absolute; image-rendering: pixelated; image-rendering: crisp-edges; pointer-events: none; opacity: 0.72; }
+  .zone { position: absolute; pointer-events: auto; touch-action: none; }
+  #padZone { left: 0; bottom: 0; width: 46%; height: 82%; }
+  #btnZone { right: 0; bottom: 0; width: 46%; height: 82%; }
+  #sysZone { right: 0; top: 0; width: 56px; height: 86px; z-index: 3; }
+  #rotate {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center; flex-direction: column; gap: 14px;
+    background: #1d1a26; color: #fff4dc; font: 700 16px/1.4 monospace; text-align: center; padding: 16px; z-index: 5;
+  }
+  @media (orientation: portrait) and (pointer: coarse) { #rotate { display: flex; } }
+</style>
+</head>
+<body>
+<canvas id="screen"></canvas>
+<div id="touch">
+  <canvas id="padC" width="44" height="44"></canvas>
+  <canvas id="nubC" width="20" height="20"></canvas>
+  <canvas id="btnA" width="34" height="34"></canvas>
+  <canvas id="btnB" width="34" height="34"></canvas>
+  <canvas id="btnP" width="16" height="16"></canvas>
+  <canvas id="btnM" width="16" height="16"></canvas>
+  <div class="zone" id="padZone"></div>
+  <div class="zone" id="btnZone"></div>
+  <div class="zone" id="sysZone"></div>
+</div>
+<div id="rotate"><div style="font-size:40px">&#8635;</div>Turn your phone sideways.<br>The beach is wider than it is tall.</div>
+<script>
+(() => {
+'use strict';
+/* =============================================================================
+   SWASH: a hooded plover, three chicks and an incoming storm.
+
+   How the picture is made (see .claude/skills/pixel-art/SKILL.md):
+   - Everything is palette indices in a 320x180 indexed framebuffer, sent through a LUT once per frame.
+   - The beach is a ground plane. A point (x, g) at height z is drawn at screen row g - z. Rocks are a real
+     height field, so birds can climb them, water runs round them, and occlusion is one lookup (landG).
+   - The sea is simulated per column: each wave travels in, breaks, runs up the sand (uprush) and drains
+     (backwash). front[x] is the waterline for this tick and drives the picture, the danger, the food,
+     the wet sand and the surf sound.
+   ============================================================================= */
+
+/* ---------- CONSTANTS ---------- */
+const W = 320, H = 180;          // logical screen
+const WW = 480;                  // world width; the left 320 px are the framing of the reference photo
+const HZ = 50;                   // horizon row
+const GMAX = 171;                // lowest row a bird can stand on
+const STEP = 1 / 60;
+const QS = new URLSearchParams(location.search);
+
+/* ---------- PALETTE ----------
+   0-34: core (birds, food, UI, FX), the same in every mood.
+   SC..SC+31: the scene ramp, swapped per mood through the LUT. SC2..SC2+31 is the incoming mood, so a change
+   of light can sweep across the beach with a dithered edge instead of a cut. */
+const CORE = [
+  '#0d0b12', '#1d1a26',                                   // 0 ink, 1 outline
+  '#2b2736', '#4c475e',                                   // 2-3 hood
+  '#5f504e', '#8b7464', '#b59a7c',                        // 4-6 back: cool shadow -> warm light
+  '#8f97ad', '#cdd3de', '#ffffff',                        // 7-9 white plumage
+  '#981c30', '#ee3e36', '#ff8f66',                        // 10-12 bill / danger red
+  '#d9716c',                                              // 13 legs
+  '#5a4238', '#a07c54', '#d8b67c', '#f6e2b0',             // 14-17 chick down
+  '#5b6680', '#93a0b8',                                   // 18-19 gull grey
+  '#1b36a4', '#3f7df2', '#a4d2ff',                        // 20-22 bluebottle, Chip's band
+  '#b5601f', '#f5ae2e', '#ffe27a',                        // 23-25 gold: food, sparks, Pip's band
+  '#33321c', '#625a26', '#948a3a',                        // 26-28 kelp and dune grass
+  '#fff4dc', '#262438', '#8a86a0',                        // 29-31 UI text, shadow, dim
+  '#ff6fa0', '#5fd08a', '#b8f0e8',                        // 32 Dot's band, 33 good, 34 droplet
+];
+const C = { INK: 0, OUT: 1, HOOD: 2, BACK: 4, WHI: 7, RED: 10, LEG: 13, CH: 14, GUL: 18, BLU: 20, GOLD: 23, KELP: 26,
+  UI: 29, UISH: 30, UIDIM: 31, PINK: 32, GOOD: 33, DROP: 34 };
+const SC = 40, SC2 = 80, SCN = 32;
+const R_SKY = SC, R_FAR = SC + 7, R_SEA = SC + 10, R_FOAM = SC + 16, R_DRY = SC + 18, R_WET = SC + 22, R_ROCK = SC + 26;
+// each mood: sky 7, headland 3, sea 6, foam 2, dry sand 4, wet sand 4, rock 6 (dark -> light)
+const MOODS = [
+  /* 0 OVERCAST: sampled from the photo */
+  ['#5c6a80', '#6e7c93', '#8190a6', '#96a4b7', '#acb8c6', '#c5cfd6', '#e9edea', '#46525f', '#5a6773', '#8c949a',
+   '#4f6c76', '#5f8188', '#759a9a', '#8fb4ac', '#aacdc0', '#c6e2d2', '#d3e0e2', '#f7fbf6', '#aba6a6', '#c4beb6', '#d9d3c6', '#ebe6d8',
+   '#7f7f8a', '#959499', '#aca9a9', '#c0c2c4', '#231f24', '#37302f', '#514740', '#6f6152', '#8f7e66', '#b3a284'],
+  /* 1 SQUALL: green-grey, rain */
+  ['#3c4859', '#4b596b', '#5c6b7d', '#6f7e8e', '#8492a0', '#9ca9b2', '#bcc6c8', '#313c48', '#43505c', '#6a747c',
+   '#35525c', '#44686e', '#578080', '#6f9a92', '#8ab5a6', '#a9d0bc', '#b3c5c9', '#e6f0ec', '#8b8688', '#a39e99', '#b9b3a8', '#cdc7b8',
+   '#5f606c', '#73747d', '#88888d', '#9ea3a9', '#1b181f', '#2b2628', '#403935', '#594f45', '#756856', '#958770'],
+  /* 2 THUNDER: indigo sky, the sea keeps the last light */
+  ['#23243c', '#2f3350', '#3e4566', '#51597b', '#686f90', '#8488a4', '#aba9bb', '#1c2034', '#2a3048', '#4a5068',
+   '#1f3c50', '#2a5364', '#3a6c78', '#4f888a', '#6ba79c', '#93c8b2', '#93a6b8', '#d6e4e8', '#6a6578', '#807a88', '#989098', '#b0a7a6',
+   '#454660', '#565870', '#6a6c82', '#8288a0', '#14111c', '#211d2a', '#332d38', '#4a4248', '#655a58', '#84766c'],
+  /* 3 BREAK: the cloud opens, gold on everything */
+  ['#5f6f98', '#8088ac', '#a79fb8', '#cfb4b4', '#efc9a4', '#ffe0aa', '#fff6d8', '#4c5578', '#6a6c8c', '#b89a90',
+   '#3f7f92', '#529aa2', '#6fb8b0', '#92d2bc', '#b8e6c8', '#dcf6d8', '#ecdcd0', '#fffdf2', '#c49e90', '#dcb89c', '#f0d2ae', '#ffe9c6',
+   '#9a8a98', '#b49ea0', '#d0b4a8', '#f0d0b0', '#2c2028', '#4a3234', '#6c4a40', '#92684e', '#bb8c62', '#e6ba80'],
+];
+const M_CALM = 0, M_SQUALL = 1, M_THUNDER = 2, M_BREAK = 3;
+// lightning: every scene colour snaps to one of a few pale or ink steps that already exist in the palette
+const FLASH_FROM = [3, 4, 4, 5, 5, 6, 6, 0, 0, 1, 2, 3, 4, 5, 6, 6, 17, 17, 5, 6, 6, 17, 3, 4, 5, 6, 26, 26, 27, 3, 5, 6];
+const PAL = CORE.concat(MOODS[0], MOODS[1], MOODS[2], MOODS[3]);
+const hex32 = h => { const n = parseInt(h.slice(1), 16); return (0xff000000 | ((n & 255) << 16) | (n & 0xff00) | (n >> 16)) >>> 0; };
+const LUT = new Uint32Array(256), LUTF = new Uint32Array(256);
+for (let i = 0; i < CORE.length; i++) LUT[i] = LUTF[i] = hex32(CORE[i]);
+let moodNow = 0, moodNext = 0;
+function loadMood(m, base) { for (let i = 0; i < SCN; i++) { LUT[base + i] = hex32(MOODS[m][i]); LUTF[base + i] = hex32(MOODS[0][FLASH_FROM[i]]); } }
+function setMood(m) { moodNow = moodNext = m; loadMood(m, SC); loadMood(m, SC2); }
+setMood(0);
+
+/* ---------- DISPLAY ---------- */
+const $ = id => document.getElementById(id);
+const screenC = $('screen'), sctx = screenC.getContext('2d');
+const off = document.createElement('canvas'); off.width = W; off.height = H;
+const octx = off.getContext('2d', { willReadFrequently: true });
+const img = octx.createImageData(W, H), out32 = new Uint32Array(img.data.buffer);
+const fb = new Uint8Array(W * H);
+const SAFE = { t: 0, r: 0, b: 0, l: 0 };
+let touchMode = false;
+const view = { x: 0, y: 0, s: 1, pw: W, ph: H };
+function resize() {
+  const cs = getComputedStyle(document.documentElement);
+  SAFE.t = parseFloat(cs.getPropertyValue('--sat')) || 0; SAFE.r = parseFloat(cs.getPropertyValue('--sar')) || 0;
+  SAFE.b = parseFloat(cs.getPropertyValue('--sab')) || 0; SAFE.l = parseFloat(cs.getPropertyValue('--sal')) || 0;
+  const vw = innerWidth, vh = innerHeight, fit = Math.min(vw / W, vh / H);
+  // desktop: largest integer scale. Touch: fill the short side (the pixel-art skill allows this for phones only).
+  const s = touchMode ? fit : Math.max(1, Math.floor(fit));
+  const dpr = touchMode ? Math.min(3, window.devicePixelRatio || 1) : 1, k = Math.max(1, Math.ceil(s * dpr));
+  view.s = s; view.x = Math.floor((vw - W * s) / 2); view.y = Math.floor((vh - H * s) / 2);
+  view.pw = W * k; view.ph = H * k; screenC.width = view.pw; screenC.height = view.ph;
+  screenC.style.width = W * s + 'px'; screenC.style.height = H * s + 'px'; screenC.style.left = view.x + 'px'; screenC.style.top = view.y + 'px';
+  sctx.imageSmoothingEnabled = false;
+  if (touchMode) layoutTouch();
+}
+function present(flash) {
+  const L = flash ? LUTF : LUT;
+  for (let i = 0; i < fb.length; i++) out32[i] = L[fb[i]];
+  octx.putImageData(img, 0, 0);
+  sctx.drawImage(off, 0, 0, view.pw, view.ph);
+}
+
+/* ---------- MATHS ---------- */
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, v) => { v = clamp((v - a) / (b - a), 0, 1); return v * v * (3 - 2 * v); };
+const ease = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+function hash(n) { n = (n | 0) * 374761393 + 668265263 | 0; n = Math.imul(n ^ n >>> 13, 1274126177); return ((n ^ n >>> 16) >>> 0) / 4294967296; }
+const RS = new Uint32Array([0x9e3779b9]);
+function rnd() { let x = RS[0]; x ^= x << 13; x ^= x >>> 17; x ^= x << 5; RS[0] = x; return (x >>> 0) / 4294967296; }
+const rr = (a, b) => a + (b - a) * rnd();
+
+/* ---------- DRAWING PRIMITIVES ---------- */
+let tb = fb, tw = W, th = H;
+function target(buf, w, h) { tb = buf; tw = w; th = h; }
+const BAYER = new Uint8Array([0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]);
+const bay = (x, y) => BAYER[((y & 3) << 2) | (x & 3)];
+function px(x, y, c) { x |= 0; y |= 0; if (x >= 0 && y >= 0 && x < tw && y < th) tb[y * tw + x] = c; }
+function rect(x, y, w, h, c) {
+  x |= 0; y |= 0; let x1 = x + (w | 0), y1 = y + (h | 0); if (x < 0) x = 0; if (y < 0) y = 0; if (x1 > tw) x1 = tw; if (y1 > th) y1 = th;
+  if (x1 > x) for (let j = y; j < y1; j++) tb.fill(c, j * tw + x, j * tw + x1);
+}
+function drect(x, y, w, h, c, level) {
+  x |= 0; y |= 0; for (let j = Math.max(0, y); j < Math.min(th, y + h); j++) for (let i = Math.max(0, x); i < Math.min(tw, x + w); i++) if (level > bay(i, j)) tb[j * tw + i] = c;
+}
+function line(x0, y0, x1, y1, c, t) {
+  x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+  const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, o = (t - 1) >> 1; let e = dx + dy;
+  for (let n = 0; n < 512; n++) {
+    for (let j = 0; j < t; j++) for (let i = 0; i < t; i++) px(x0 + i - o, y0 + j - o, c);
+    if (x0 === x1 && y0 === y1) break; const e2 = 2 * e; if (e2 >= dy) { e += dy; x0 += sx; } if (e2 <= dx) { e += dx; y0 += sy; }
+  }
+}
+function ellipse(cx, cy, rx, ry, c) { for (let y = -Math.ceil(ry); y <= ry; y++) { const k = 1 - (y * y) / (ry * ry); if (k < 0) continue; const hw = Math.round(Math.sqrt(k) * rx); for (let x = -hw; x <= hw; x++) px(cx + x, cy + y, c); } }
+function poly(pts, c) {        // even-odd scanline fill, load time only
+  let y0 = 1e9, y1 = -1e9; for (let i = 1; i < pts.length; i += 2) { y0 = Math.min(y0, pts[i]); y1 = Math.max(y1, pts[i]); }
+  for (let y = Math.floor(y0); y <= y1; y++) { const xs = [];
+    for (let i = 0; i < pts.length; i += 2) { const ax = pts[i], ay = pts[i + 1], j = (i + 2) % pts.length, bx = pts[j], by = pts[j + 1]; if ((ay <= y + 0.5) !== (by <= y + 0.5)) xs.push(ax + (y + 0.5 - ay) / (by - ay) * (bx - ax)); }
+    xs.sort((a, b) => a - b); for (let i = 0; i + 1 < xs.length; i += 2) for (let x = Math.round(xs[i]); x <= Math.round(xs[i + 1]) - 1; x++) px(x, y, c); }
+}
+
+/* ---------- FONTS: 5x7 for words, 3x5 for small print ---------- */
+const GLYPHS = {
+  A: '.###.#...##...#######...##...##...#', B: '####.#...##...#####.#...##...#####.', C: '.###.#...##....#....#....#...#.###.',
+  D: '####.#...##...##...##...##...#####.', E: '######....#....####.#....#....#####', F: '######....#....####.#....#....#....',
+  G: '.###.#...##....#.####...##...#.####', H: '#...##...##...#######...##...##...#', I: '.###...#....#....#....#....#...###.',
+  J: '..###...#....#....#....#.#..#..##..', K: '#...##..#.#.#..##...#.#..#..#.#...#', L: '#....#....#....#....#....#....#####',
+  M: '#...###.###.#.##.#.##...##...##...#', N: '#...##...###..##.#.##..###...##...#', O: '.###.#...##...##...##...##...#.###.',
+  P: '####.#...##...#####.#....#....#....', Q: '.###.#...##...##...##.#.##..#..##.#', R: '####.#...##...#####.#.#..#..#.#...#',
+  S: '.###.#...##.....###.....##...#.###.', T: '#####..#....#....#....#....#....#..', U: '#...##...##...##...##...##...#.###.',
+  V: '#...##...##...##...##...#.#.#...#..', W: '#...##...##...##.#.##.#.##.#.#.#.#.', X: '#...##...#.#.#...#...#.#.#...##...#',
+  Y: '#...##...#.#.#...#....#....#....#..', Z: '#####....#...#...#...#...#....#####',
+  0: '.###.#...##..###.#.###..##...#.###.', 1: '..#...##....#....#....#....#...###.', 2: '.###.#...#....#...#...#...#...#####',
+  3: '####.....#....#.###.....#....#####.', 4: '...#...##..#.#.#..#.#####...#....#.', 5: '######....####.....#....##...#.###.',
+  6: '..##..#...#....####.#...##...#.###.', 7: '#####....#...#...#...#....#....#...', 8: '.###.#...##...#.###.#...##...#.###.',
+  9: '.###.#...##...#.####....#...#..##..',
+  '.': '..........................##...##..', ',': '.....................##....#...#...', '!': '..#....#....#....#....#.........#..',
+  '?': '.###.#...#....#...#...#.........#..', ':': '......##...##........##...##.......', '-': '................###................',
+  "'": '..#....#...#.......................', '/': '....#...#....#...#...#....#...#....', '+': '.......#....#..#####..#....#.......',
+  '&': '.##..#..#.#.#...#...#.#.##..#..##.#',
+};
+const GL5 = new Array(128).fill(null);
+for (const k in GLYPHS) { const c = k.charCodeAt(0), b = new Uint8Array(35); for (let i = 0; i < 35; i++) b[i] = GLYPHS[k].charCodeAt(i) === 35 ? 1 : 0; GL5[c] = b; const l = k.toLowerCase().charCodeAt(0); if (!GL5[l]) GL5[l] = b; }
+const GLYPH3 = 'A.#.#.#####.##.#B##.#.###.#.###.C.###..#..#...##D##.#.##.##.###.E####..##.#..###F####..##.#..#..G.###..#.##.#.##H#.##.#####.##.#I###.#..#..#.###J..#..#..##.#.#.K#.##.###.#.##.#L#..#..#..#..###M#.########.##.#N##.#.##.##.##.#O.#.#.##.##.#.#.P##.#.###.#..#..Q.#.#.##.###..##R##.#.###.#.##.#S.###...#...###.T###.#..#..#..#.U#.##.##.##.####V#.##.##.##.#.#.W#.##.########.#X#.##.#.#.#.##.#Y#.##.#.#..#..#.Z###..#.#.#..###0####.##.##.####1.#.##..#..#.###2##...#.#.#..###3##...#.#...###.4#.##.####..#..#5####..##...###.6.###..####.####7###..#.#..#..#.8####.#####.####9####.####..###...............#.!.#..#..#.....#.:....#.....#....-......###......,..........#.#..?##...#.#.....#.+....#.###.#....';
+const GL3 = new Uint16Array(128);
+for (let i = 0; i < GLYPH3.length; i += 16) { let m = 0; for (let k = 0; k < 15; k++) if (GLYPH3.charCodeAt(i + 1 + k) === 35) m |= 1 << k; GL3[GLYPH3.charCodeAt(i)] = m; }
+GL3[38] = GL3[43]; GL3[39] = 2 | 16;
+function textW(s) { let w = 0; for (let i = 0; i < s.length; i++) w += s.charCodeAt(i) === 32 ? 4 : 6; return w - 1; }
+function glyph5(code, x, y, c, sh) { const g = GL5[code & 127]; if (!g) return; for (let i = 0; i < 35; i++) if (g[i]) { const gx = x + i % 5, gy = y + ((i / 5) | 0); if (sh >= 0) { px(gx + 1, gy, sh); px(gx - 1, gy, sh); px(gx, gy + 1, sh); px(gx, gy - 1, sh); px(gx + 1, gy + 1, sh); } } for (let i = 0; i < 35; i++) if (g[i]) px(x + i % 5, y + ((i / 5) | 0), c); }
+function text(s, x, y, c, al) {   // al: 0 left, 1 centre, 2 right. Shadowed outline so it reads over surf
+  if (al === 1) x -= textW(s) >> 1; else if (al === 2) x -= textW(s);
+  for (let i = 0, cx = x; i < s.length; i++) { const k = s.charCodeAt(i); if (k === 32) { cx += 4; continue; } const g = GL5[k & 127]; if (g) for (let j = 0; j < 35; j++) if (g[j]) { const gx = cx + j % 5, gy = y + ((j / 5) | 0); px(gx + 1, gy, C.UISH); px(gx - 1, gy, C.UISH); px(gx, gy + 1, C.UISH); px(gx, gy - 1, C.UISH); px(gx + 1, gy + 1, C.UISH); px(gx - 1, gy + 1, C.UISH); px(gx, gy + 2, C.UISH); } cx += 6; }
+  for (let i = 0, cx = x; i < s.length; i++) { const k = s.charCodeAt(i); if (k === 32) { cx += 4; continue; } const g = GL5[k & 127]; if (g) for (let j = 0; j < 35; j++) if (g[j]) px(cx + j % 5, y + ((j / 5) | 0), c); cx += 6; }
+}
+function text3(s, x, y, c, al) {
+  if (al === 1) x -= (s.length * 4 - 1) >> 1; else if (al === 2) x -= s.length * 4 - 1;
+  for (let i = 0; i < s.length; i++) { let k = s.charCodeAt(i); if (k >= 97 && k <= 122) k -= 32; glyph3(k, x + i * 4, y, c); }
+}
+function ink3(s, x, y, al) {      // small print on pale sand: plain dark ink, no shadow
+  if (al === 1) x -= (s.length * 4 - 1) >> 1; else if (al === 2) x -= s.length * 4 - 1;
+  for (let i = 0; i < s.length; i++) { const m = GL3[s.charCodeAt(i) & 127]; for (let j = 0; j < 15; j++) if (m & (1 << j)) px(x + i * 4 + j % 3, y + ((j / 3) | 0), C.OUT); }
+}
+function glyph3(k, x, y, c) { const m = GL3[k & 127]; for (let j = 0; j < 15; j++) if (m & (1 << j)) { const gx = x + j % 3, gy = y + ((j / 3) | 0); px(gx + 1, gy + 1, C.UISH); px(gx, gy + 1, C.UISH); } for (let j = 0; j < 15; j++) if (m & (1 << j)) px(x + j % 3, y + ((j / 3) | 0), c); }
+function num5(n, xr, y, c, minD) { n = Math.max(0, n | 0); let x = xr - 5, d = 0; do { glyph5(48 + n % 10, x, y, c, C.UISH); n = (n / 10) | 0; x -= 6; d++; } while (n > 0 || d < minD); return x + 6; }
+function inkNum(n, xl, y) { n = Math.max(0, n | 0); let div = 1; while (div * 10 <= n) div *= 10; while (div >= 1) { inkGlyph(48 + ((n / div) | 0) % 10, xl, y); xl += 4; div = (div / 10) | 0; } }
+function inkGlyph(k, x, y) { const m = GL3[k & 127]; for (let j = 0; j < 15; j++) if (m & (1 << j)) px(x + j % 3, y + ((j / 3) | 0), C.OUT); }
+function num3(n, xl, y, c) { n = Math.max(0, n | 0); let div = 1; while (div * 10 <= n) div *= 10; while (div >= 1) { glyph3(48 + ((n / div) | 0) % 10, xl, y, c); xl += 4; div = (div / 10) | 0; } return xl; }
+
+/* ---------- NOISE TILES (all wrap at 128) ---------- */
+const TN = 128, TM = TN - 1;
+function valueTile(fx, fy, oct, seed) {   // tileable fractal value noise, 0..255
+  const out = new Float32Array(TN * TN); let amp = 1, tot = 0;
+  for (let o = 0; o < oct; o++) {
+    for (let y = 0; y < TN; y++) for (let x = 0; x < TN; x++) {
+      const u = x / TN * fx, v = y / TN * fy, xi = u | 0, yi = v | 0, a = u - xi, b = v - yi, sa = a * a * (3 - 2 * a), sb = b * b * (3 - 2 * b);
+      const h = (i, j) => hash((i % fx) * 131 + (j % fy) * 7919 + seed * 1013 + o * 97);
+      out[y * TN + x] += amp * lerp(lerp(h(xi, yi), h(xi + 1, yi), sa), lerp(h(xi, yi + 1), h(xi + 1, yi + 1), sa), sb);
+    }
+    tot += amp; amp *= 0.55; fx *= 2; fy *= 2;
+  }
+  let lo = 1e9, hi = -1e9; for (let i = 0; i < out.length; i++) { lo = Math.min(lo, out[i]); hi = Math.max(hi, out[i]); }
+  const q = new Uint8Array(TN * TN); for (let i = 0; i < q.length; i++) q[i] = (out[i] - lo) / (hi - lo) * 255; return q;
+}
+function laceTile(n, sx, sy, seed) {      // Worley F2-F1: small values trace cell borders, which is what foam lace looks like
+  const X = [], Y = []; for (let i = 0; i < n; i++) { X.push(hash(i * 3 + seed) * TN); Y.push(hash(i * 7 + seed + 1) * TN); }
+  const q = new Uint8Array(TN * TN);
+  for (let y = 0; y < TN; y++) for (let x = 0; x < TN; x++) { let a = 1e9, b = 1e9;
+    const wx = (x + (nSea[y * TN + x] - 128) * 0.075 + 256) % TN, wy = (y + (nSea2[y * TN + x] - 128) * 0.05 + 256) % TN;     // domain warp: curls instead of polygons
+    for (let i = 0; i < n; i++) { let dx = Math.abs(wx - X[i]), dy = Math.abs(wy - Y[i]); if (dx > 64) dx = 128 - dx; if (dy > 64) dy = 128 - dy; const d = Math.sqrt(dx * dx * sx + dy * dy * sy); if (d < a) { b = a; a = d; } else if (d < b) b = d; }
+    q[y * TN + x] = Math.min(255, (b - a) * 22); }
+  return q;
+}
+const nSea = valueTile(6, 14, 4, 11), nSea2 = valueTile(8, 20, 3, 23), nSand = valueTile(3, 5, 5, 37), nRock = valueTile(12, 16, 3, 41), nCloud = valueTile(3, 4, 5, 53), nCloud2 = valueTile(4, 6, 5, 71);
+const lace = laceTile(95, 0.45, 1.5, 5), lace2 = laceTile(150, 0.6, 1.3, 9);
+const N = (t, x, y) => t[((y & TM) << 7) | (x & TM)];
+
+/* =============================================================================
+   THE BEACH: shoreline, rock height field, baked land
+   ============================================================================= */
+const shore = new Float32Array(WW), shelter = new Float32Array(WW);
+for (let x = 0; x < WW; x++) {
+  shore[x] = 82 + 12 * smooth(20, 420, x) + 2.0 * Math.sin(x / 61) + 1.1 * Math.sin(x / 23 + 2);
+  shelter[x] = 0.42 + 0.58 * smooth(60, 200, x);        // the rock shelf on the left breaks the waves, as in the photo
+}
+const HF = new Float32Array(WW * H);                     // rock height above the sand at ground point (x, g)
+// cx, cy, rx, ry, height, edge sharpness, roughness
+const ROCKS = [
+  // shelf running out to sea
+  [18, 76, 50, 10, 9, 4, 0.30], [70, 76, 46, 7, 8, 4, 0.30], [112, 75, 30, 4.5, 6, 4, 0.35], [40, 85, 34, 4, 4, 4, 0.4], [92, 82, 22, 3.5, 4, 4, 0.4], [143, 75, 14, 2.4, 3, 3, 0.5], [163, 76, 7, 1.6, 2, 3, 0.5], [126, 81, 8, 1.6, 2, 3, 0.4],
+  // big slab, front left: high ground
+  [22, 126, 48, 14, 9, 5, 0.16], [60, 121, 22, 7, 7, 5, 0.2], [4, 113, 10, 6, 13, 3, 0.15], [20, 113, 11, 4.5, 11, 3, 0.12],
+  // three boulders in the middle
+  [92, 123, 16, 6.5, 10, 2.6, 0.10], [113, 119, 14, 4.5, 8, 2.6, 0.12], [135, 113, 13, 5, 9, 2.6, 0.14], [124, 117, 6, 2.5, 5, 2.6, 0.1],
+  // slab, right: high ground
+  [404, 130, 40, 12, 9, 5, 0.16], [432, 122, 20, 7, 12, 3, 0.14], [366, 133, 14, 5, 6, 3, 0.15], [352, 121, 9, 3.5, 7, 2.6, 0.1],
+  // strays
+  [232, 139, 4, 1.8, 3, 2.6, 0.1], [240, 141, 2.5, 1.2, 2, 2.6, 0.1], [305, 116, 5, 2, 3, 2.6, 0.2], [180, 154, 3, 1.4, 2, 2.6, 0.1], [472, 146, 14, 5, 7, 3, 0.15],
+];
+for (let r = 0; r < ROCKS.length; r++) {
+  const k = ROCKS[r], cx = k[0], cy = k[1], rx = k[2], ry = k[3], h = k[4], sharp = k[5], rough = k[6];
+  for (let y = Math.max(HZ, Math.floor(cy - ry * 1.5)); y <= Math.min(H - 1, cy + ry * 1.5); y++) for (let x = Math.max(0, Math.floor(cx - rx * 1.4)); x <= Math.min(WW - 1, cx + rx * 1.4); x++) {
+    const dx = (x - cx) / rx, dy = (y - cy) / ry;
+    const d = Math.sqrt(dx * dx + dy * dy) + (N(nRock, x + r * 17, y * 2 + r * 31) / 255 - 0.5) * rough * 2;
+    if (d >= 1) continue;
+    let v = h * Math.min(1, (1 - d) * sharp);
+    if (sharp < 4) v = h * Math.sqrt(Math.max(0, 1 - d * d));                 // boulders are domes, slabs are plateaus
+    v += (N(nRock, x * 2 + 9, y * 3) / 255 - 0.5) * Math.min(2.2, v * 0.5);
+    const i = y * WW + x; if (v > HF[i]) HF[i] = v;
+  }
+}
+const heightAt = (x, g) => { x = clamp(Math.round(x), 0, WW - 1); g = clamp(Math.round(g), HZ, H - 1); return HF[g * WW + x]; };
+
+// Baked per screen-space world pixel: which ground row it shows (landG) and what colour it has.
+const landG = new Uint8Array(WW * H), landI = new Uint8Array(WW * H);   // landI: 0 = bare sand/sea floor, else a palette index
+const dryB = new Uint8Array(WW * H), wetB = new Uint8Array(WW * H);     // sand tone 0..3 when dry / when wet
+function bakeLand() {
+  for (let x = 0; x < WW; x++) for (let y = 0; y < H; y++) landG[y * WW + x] = y;
+  for (let x = 0; x < WW; x++) {
+    for (let g = HZ; g < H; g++) {
+      const i = g * WW + x, h = HF[i]; if (h < 0.6) continue;
+      const hn = g + 1 < H ? HF[i + WW] : h, hb = HF[i - WW], hl = x > 0 ? HF[i - 1] : h, hr = x < WW - 1 ? HF[i + 1] : h;
+      const top = g - Math.round(h), bot = Math.min(H - 1, g - Math.round(Math.min(h, hn)) + (hn < h ? 1 : 0));
+      // light comes from the bright gap in the cloud: back right
+      let lv = 3.1 + (hl - hr) * 0.38 + (hn - hb) * 0.34 + (N(nRock, x * 3, g * 5) / 255 - 0.5) * 2.4 + (N(nSand, x * 2, g * 4) / 255 - 0.5) * 1.6;
+      if (g < 95) { lv -= 0.9; if (N(nRock, x, g * 9) < 92) lv -= 1.1; }     // wet strata on the shelf
+      for (let sy = Math.max(HZ - 4, top); sy <= Math.max(top, bot); sy++) {
+        const face = sy > top ? Math.min(2.2, (sy - top) * 0.55 + 0.5) : 0, l = clamp(Math.floor(lv - face + bay(x, sy) / 16), 0, 5);
+        landG[sy * WW + x] = g; landI[sy * WW + x] = R_ROCK + l;
+      }
+    }
+  }
+  for (let y = HZ; y < H; y++) for (let x = 0; x < WW; x++) {
+    const i = y * WW + x, b = bay(x, y) / 16;
+    // broad undulations, long drainage streaks running down to the sea, grain
+    const u = N(nSand, (x * 0.7) | 0, (y * 1.3) | 0) / 255, st = N(nSand, ((x + y * 1.6) * 0.45) | 0, (y * 3) | 0) / 255;
+    let d = 1.7 + (u - 0.5) * 2.1 + (st - 0.5) * 1.3 + smooth(90, 175, y) * 0.8;
+    let shade = 0;                                                            // contact and cast shadow from rocks behind and to the right
+    for (let k = 1; k <= 7; k++) { const gx = x + k, gy = y - (k >> 1); if (gx < WW && HF[gy * WW + gx] > k * 1.2) shade = Math.max(shade, 1.7 - k * 0.12); }
+    if (HF[(y - 1) * WW + x] > 1 || HF[(y - 2) * WW + x] > 1.5) shade = Math.max(shade, 1.8);
+    const patch = smooth(1.0, 0.72, Math.hypot((x - 18) / 74, (y - 181) / 17) + (N(nRock, x, y * 3) / 255 - 0.5) * 0.35);   // the dark basalt sand, bottom left
+    dryB[i] = clamp(Math.floor(d - shade * 1.2 + b), 0, 3);
+    wetB[i] = clamp(Math.floor(1.35 + (N(nSea, (x * 0.55) | 0, (y * 4) | 0) / 255 - 0.5) * 1.5 + (u - 0.5) * 0.8 - shade * 0.8 + (b - 0.5) * 0.45), 0, 2);
+    if (patch > 0.02 && !landI[i] && patch + (hash(x * 17 + y * 1931) - 0.5) * 0.5 > 0.3) { const h = hash(x * 337 + y * 71); landI[i] = h > 0.93 ? R_ROCK + 4 : h > 0.7 ? R_ROCK + 2 : h > 0.3 ? R_ROCK + 1 : R_ROCK; }
+    if (!landI[i] && y > 96) { const h = hash(x * 911 + y * 3571);            // grit, twigs, shell chips
+      if (h < 0.0012) landI[i] = R_ROCK + 2; else if (h < 0.0022) landI[i] = R_WET; else if (h > 0.9992) landI[i] = R_FOAM + 1; }
+  }
+  // twigs and kelp scraps above the usual waterline
+  for (let k = 0; k < 16; k++) { const x = 20 + ((hash(k * 5 + 2) * (WW - 40)) | 0), y = 138 + ((hash(k * 9 + 4) * 34) | 0), n = 2 + ((hash(k) * 4) | 0); for (let i = 0; i < n; i++) { const q = (y + ((i * (hash(k * 3) - 0.5) * 1.4) | 0)) * WW + x + i; if (!landI[q]) landI[q] = i ? C.KELP + 1 : C.KELP; } }
+}
+bakeLand();
+
+/* =============================================================================
+   THE SEA
+   ============================================================================= */
+let tick = 0;                                             // global 60 Hz tick
+const NW = 6;                                             // wave pool
+const wv = { on: new Uint8Array(NW), p: new Float32Array(NW), v: new Float32Array(NW), R: new Float32Array(NW), t: new Float32Array(NW),
+  up: new Float32Array(NW), dn: new Float32Array(NW), h: new Float32Array(NW), seed: new Int32Array(NW), big: new Uint8Array(NW), turned: new Uint8Array(NW), broke: new Uint8Array(NW) };
+const front = new Float32Array(WW), vel = new Float32Array(WW), peakG = new Float32Array(WW), surge = new Uint8Array(WW);
+const wetT = new Int32Array(WW * H).fill(-99999);         // tick at which each bit of sand was last under water
+const mark = new Uint8Array(WW * H);                      // footprints, until the sea takes them
+const NRES = 3, resG = new Uint8Array(WW * NRES), resT = new Int32Array(WW * NRES).fill(-99999); let resI = 0;   // foam left at the high-water line
+const SEA = new Float64Array(8); const TIDE = 0, DRAW = 1, SURF = 2, FIZZ = 3, NEXTP = 4;   // tide offset, drawback, loudness of the break and of the swash
+front.set(shore);
+const lapOf = (k, x) => 1 - 0.34 * N(nSea2, (x * 0.42 + wv.seed[k] * 13) | 0, wv.seed[k]) / 255 - 0.10 * N(nSea2, x + wv.seed[k] * 7, 40 + wv.seed[k]) / 255;
+const lagOf = (k, x) => ((wv.seed[k] & 1 ? x : WW - x) / WW) * 0.55 + N(nSea, (x * 0.3 + wv.seed[k] * 5) | 0, 9) / 255 * 0.25;
+function addWave(R, travel, big) {                        // R > 90 is the king tide: a wall that hides the horizon
+  for (let k = 0; k < NW; k++) if (!wv.on[k]) {
+    wv.on[k] = 1; wv.p[k] = 0; wv.v[k] = 1 / travel; wv.R[k] = R; wv.t[k] = 0; wv.big[k] = big ? 1 : 0; wv.turned[k] = 0; wv.broke[k] = 0;
+    wv.up[k] = 0.75 + R * 0.011; wv.dn[k] = 1.5 + R * 0.024; wv.h[k] = R > 90 ? 46 : 5 + R * 0.14; wv.seed[k] = (rnd() * 97) | 0; return k;
+  }
+  return -1;
+}
+function runup(k, x) {                                    // how far past the shoreline wave k reaches in column x right now
+  const t = wv.t[k] - lagOf(k, x); if (t <= 0) return 0;
+  const R = wv.R[k] * lapOf(k, x) * (wv.R[k] > 90 ? 1 : shelter[x]), a = t / wv.up[k];
+  if (a < 1) { const q = 1 - a; return R * (1 - q * q); }
+  const b = (t - wv.up[k]) / wv.dn[k]; return b >= 1 ? 0 : R * (1 - Math.pow(b, 1.55));
+}
+let onTurn = null, onBreak = null;                        // game hooks: wave k peaked / broke
+function stepSea(dt) {
+  let surf = 0, fizz = 0;
+  for (let k = 0; k < NW; k++) {
+    if (!wv.on[k]) continue;
+    if (wv.p[k] < 1) {
+      wv.p[k] = Math.min(1, wv.p[k] + wv.v[k] * dt);
+      if (wv.p[k] > 0.62 && !wv.broke[k]) { wv.broke[k] = 1; if (onBreak) onBreak(k); }
+      if (wv.p[k] > 0.55) surf = Math.max(surf, (wv.p[k] - 0.55) / 0.45 * Math.min(1.6, wv.R[k] / 40));
+      continue;
+    }
+    wv.t[k] += dt; const T = wv.up[k] + 0.4;
+    if (wv.t[k] < T) { surf = Math.max(surf, (1 - wv.t[k] / T) * Math.min(1.6, wv.R[k] / 40)); fizz = Math.max(fizz, Math.min(1.3, wv.R[k] / 45)); }
+    else { fizz = Math.max(fizz, (1 - (wv.t[k] - T) / wv.dn[k]) * 0.8); if (!wv.turned[k]) { wv.turned[k] = 1; resI = (resI + 1) % NRES; if (onTurn) onTurn(k); } }
+    if (wv.t[k] > wv.up[k] + wv.dn[k] + 0.9) wv.on[k] = 0;
+  }
+  SEA[SURF] += (surf - SEA[SURF]) * 0.12; SEA[FIZZ] += (fizz - SEA[FIZZ]) * 0.08;
+  for (let x = 0; x < WW; x++) {
+    let s = 1.2 + 1.3 * Math.sin(x / 19 + tick / 46) + 0.8 * Math.sin(x / 7.3 - tick / 31), sg = 0;
+    for (let k = 0; k < NW; k++) if (wv.on[k] && wv.p[k] >= 1) { const r = runup(k, x); if (r > s) { s = r; sg = 1; } }
+    const f = Math.min(H + 6, shore[x] + SEA[TIDE] - SEA[DRAW] + s), was = front[x], v = f - was;
+    if (vel[x] > 0.02 && v <= 0.02 && s > 9) { const q = resI * WW + x; resG[q] = Math.min(H - 1, f); resT[q] = tick; }
+    vel[x] = v; front[x] = f; surge[x] = sg;
+    const g1 = Math.min(H - 1, f | 0), g0 = SEA[DRAW] > 0.2 ? HZ : 76; for (let g = g0, i = g0 * WW + x; g <= g1; g++, i += WW) { wetT[i] = tick; mark[i] = 0; }
+  }
+}
+const frontAt = x => front[clamp(x | 0, 0, WW - 1)];
+const waterLevel = d => d <= 0 ? 0 : Math.min(d * 0.16 + 0.4, 3.4);
+
+/* ---------- SKY: two baked cloud sheets sliding at different speeds under a hand-set light map ---------- */
+const skyBase = new Float32Array((W + 60) * HZ);          // light map with a little parallax slack
+const SKW = W + 60;
+for (let y = 0; y < HZ; y++) for (let x = 0; x < SKW; x++) {
+  const v = y / HZ, u = x / W;
+  let l = 2.35 - 0.6 * smooth(0.25, 0.75, v) + 1.3 * smooth(0.82, 1, v) + 1.1 * smooth(0.55, 1.0, u) * (1 - 0.4 * v);
+  l -= 1.25 * Math.exp(-Math.pow((u - 0.18) / 0.33, 2) - Math.pow((v - 0.66) / 0.2, 2));      // the bruise over the headland
+  l += 2.3 * Math.exp(-Math.pow((u - 0.74) / 0.17, 2) - Math.pow((v - 0.70) / 0.13, 2));      // the gap where the light gets in
+  l += 1.0 * Math.exp(-Math.pow((u - 0.24) / 0.1, 2) - Math.pow((v - 0.24) / 0.12, 2));
+  skyBase[y * SKW + x] = l;
+}
+function drawSky(cam) {
+  const pc = clamp(Math.round(cam * 0.1), 0, 40), t1 = (tick / 26) | 0, t2 = (tick / 15) | 0;
+  for (let y = 0; y < HZ; y++) {
+    const z = 1 + y * y * 0.0011, ry = (y * 1.5 * z) | 0, ry2 = (y * 2.3 * z) | 0, xs = 0.62 + y * 0.006, o = y * SKW + pc, d = y * W;
+    for (let x = 0; x < W; x++) {
+      const a = nCloud[((ry & TM) << 7) | (((x * xs) | 0) + t1 + pc & TM)], b = nCloud2[((ry2 & TM) << 7) | (((x * xs * 1.4) | 0) + t2 + pc & TM)];
+      const up = nCloud2[(((ry2 - 4) & TM) << 7) | (((x * xs * 1.4) | 0) + t2 + pc + 2 & TM)];      // lit upper-right edges
+      let l = skyBase[o + x] + (a - 128) * 0.0125 + (b - 128) * 0.0085 + (b - up > 26 ? 0.55 : 0) + BAYER[((y & 3) << 2) | (x & 3)] * 0.0625;
+      l |= 0; fb[d + x] = R_SKY + (l < 0 ? 0 : l > 6 ? 6 : l);
+    }
+  }
+}
+/* headland and islands, baked once */
+const farW = W + 40, farT = new Uint8Array(farW), farH = 12, farB = new Uint8Array(farW * farH);
+for (let x = 0; x < farW; x++) {
+  let h = 0;
+  if (x < 186) { h = 3 + 2.6 * smooth(0, 90, x) + 1.2 * smooth(70, 120, x) + (N(nRock, x, 5) / 255 - 0.5) * 1.6; if (x > 176) h = 6 - (x - 176) * 0.06; if (x > 183) h = 4; }
+  const isle = (a, b, k) => { if (x > a && x < b) h = Math.max(h, k * Math.sqrt(Math.sin((x - a) / (b - a) * Math.PI)) + (N(nRock, x * 2, 9) / 255 - 0.5) * 1.2); };
+  isle(248, 292, 3.2); isle(303, 372, 4);
+  const hh = Math.round(h);
+  for (let j = 0; j < hh; j++) { const y = farH - 1 - j;
+    let c = R_FAR + (j === hh - 1 ? 1 : 0); if (x > 170 && x < 186) c = (x > 180 || (x + j) % 3 === 0) ? R_FAR + 2 : R_FAR + 1; else if (N(nRock, x * 3, j * 9) > 170) c = R_FAR + 1;
+    farB[y * farW + x] = c; }
+}
+function drawFar(cam) { const o = clamp(Math.round(cam * 0.15), 0, 40); for (let y = 0; y < farH; y++) for (let x = 0; x < W; x++) { const c = farB[y * farW + x + o]; if (c) fb[(HZ - farH + 1 + y) * W + x] = c; } }
+
+/* ---------- WATER, WET SAND AND ROCK: one pass over the ground plane ---------- */
+const rowPar = new Float32Array(H), rowNy = new Float32Array(H);
+{ let acc = 0; for (let y = HZ; y < H; y++) { const q = clamp((y - HZ) / 40, 0, 1); rowPar[y] = 0.2 + 0.8 * q; acc += 1.2 + 4.5 * (1 - q); rowNy[y] = acc; } }
+function drawGround(cam) {
+  const t3 = tick >> 3, t4 = (tick / 11) | 0;
+  for (let y = HZ; y < H; y++) {
+    const d0 = y * W, w0 = y * WW, by = (y & 3) << 2, par = (cam * rowPar[y]) | 0, ny = rowNy[y] | 0, far = clamp((y - HZ) / 34, 0, 1);
+    const nr = ((ny + t4) & TM) << 7, nr2 = ((ny * 2 - t3) & TM) << 7;
+    for (let sx = 0; sx < W; sx++) {
+      const x = sx + cam, i = w0 + x, g = landG[i], li = landI[i], b = BAYER[by | (sx & 3)], F = front[x], d = F - g;
+      if (d > 0) {
+        const e = g - y;                                                // height of this rock pixel above its base
+        if (li && e > 0 && e > (d * 0.16 + 0.4 < 3.4 ? d * 0.16 + 0.4 : 3.4)) { fb[d0 + sx] = li; continue; }
+        const S = shore[x], n = nSea[nr | ((x - cam + par + t3) & TM)], m = nSea2[nr2 | (((x - cam + par) * 2 - t4) & TM)];
+        let l, foam = 0;
+        if (g < S) {                                                    // open water: dark at the horizon, mint over the sand
+          l = 0.15 + 4.3 * Math.pow(far, 1.15) + (n - 128) * 0.011 + (m - 128) * 0.007;
+          if (far > 0.25 && m > 226 && n > 120) foam = 1;
+          const c = lace[(((ny + (tick >> 4)) & TM) << 7) | ((x + (tick >> 5)) & TM)]; if (far > 0.5 && c < (far - 0.45) * 26 && n > 90) foam = c < 5 ? 2 : 1;
+        } else {                                                        // the sheet running over the sand
+          const q = d < 30 ? d / 30 : 1;
+          l = 5.35 - q * 1.7 + (n - 128) * 0.009 + (m - 128) * 0.004;
+          const v = vel[x], s = F - S, c = lace[((((g * 1.0 - s * 0.72) | 0) & TM) << 7) | ((x + (tick >> 5)) & TM)];
+          const th = (v > 0 ? 24 + d * 0.15 : 11 + d * 0.3) * (n > 96 ? (n - 96) * 0.0105 : 0);
+          if (c < th) foam = c < th * 0.45 ? 2 : 1;
+          if (!foam && d < 6 && (6 - d) * 2.2 - (n - 128) * 0.03 > b) { fb[d0 + sx] = R_WET + 3; if (d > 2.2) continue; }
+          else if (!foam) { l += b * 0.0625; l |= 0; fb[d0 + sx] = R_SEA + (l < 0 ? 0 : l > 5 ? 5 : l); }
+          const eg = v > 0.05 ? 1.6 + v * 2.6 * (m / 255) + 1.2 * (n / 255) : 0.9 + (m > 150 ? 0.7 : 0);     // the leading edge: thick and white going up, a thread going down
+          if (d < eg) foam = 2; else if (d < eg + 1.4 && v > 0) foam = 1;
+          if (foam) fb[d0 + sx] = R_FOAM + foam - 1;
+          continue;
+        }
+        if (foam) { fb[d0 + sx] = R_FOAM + foam - 1; continue; }
+        l += b * 0.0625; l |= 0; fb[d0 + sx] = R_SEA + (l < 0 ? 0 : l > 5 ? 5 : l);
+        continue;
+      }
+      if (li) { fb[d0 + sx] = li; continue; }
+      if (d > -1.2 && vel[x] > 0.05) { fb[d0 + sx] = R_WET; continue; }       // shadow line under the advancing lip
+      const age = tick - wetT[i]; let c;
+      if (age < 780) {
+        const w = wetB[i], k = age + ((nSand[((g * 3 & TM) << 7) | (x & TM)] - 128) * 1.1);
+        if (k < 60) c = R_WET + (w > 0 ? 3 : 2);                                                      // mirror-bright film
+        else if (k < 190) c = R_WET + (w > 1 || (w > 0 && (190 - k) * 0.12 > b) ? 3 : w > 0 ? 2 : 1);
+        else if (k < 420) c = R_WET + w;
+        else if (k < 640) c = (640 - k) * 0.073 > b ? R_WET + (w < 2 ? w + 1 : 3) : R_DRY + (dryB[i] > 0 ? dryB[i] - 1 : 0);
+        else c = R_DRY + dryB[i];
+      } else c = R_DRY + dryB[i];
+      if (mark[i]) c = c >= R_WET ? (c > R_WET ? c - 1 : c) : (c > R_DRY ? c - 1 : R_WET + 1);
+      fb[d0 + sx] = c;
+    }
+  }
+  // foam lines and weed left at each high-water mark
+  for (let r = 0; r < NRES; r++) for (let sx = 0; sx < W; sx++) {
+    const x = sx + cam, q = r * WW + x, age = tick - resT[q]; if (age > 1500) continue; const g = resG[q]; if (g <= front[x] || landI[g * WW + x]) continue;
+    const h = hash(x * 13 + g * 7);
+    if (age < 420 && h * 420 > age) { fb[g * W + sx] = R_FOAM + (h > 0.7 ? 1 : 0); } else if (h < 0.16) fb[g * W + sx] = h < 0.05 ? C.KELP + 1 : R_WET;
+  }
+}
+/* ---------- SWELL: each travelling wave is a lit face with foam spilling down it, drawn back to front ---------- */
+const order = new Uint8Array(NW);
+const crestY = (k, x) => { const p = wv.p[k], S = shore[x] + SEA[TIDE] - SEA[DRAW] * 0.8; return HZ + 1 + (S - HZ) * Math.pow(p, 1.35) + (N(nSea2, (x * 0.35 + wv.seed[k] * 9) | 0, wv.seed[k] * 3) / 255 - 0.5) * 7 * p; };
+function drawSwell(cam) {
+  let n = 0; for (let k = 0; k < NW; k++) if (wv.on[k] && wv.t[k] < 0.7) { let j = n++; while (j > 0 && wv.p[order[j - 1]] > wv.p[k]) { order[j] = order[j - 1]; j--; } order[j] = k; }
+  for (let o = 0; o < n; o++) {
+    const k = order[o], p = wv.p[k], fall = p >= 1 ? 1 - wv.t[k] / 0.7 : 1; if (p < 0.04) continue;
+    const grow = Math.pow(p, wv.R[k] > 90 ? 1.25 : 0.9) * (p > 0.8 ? 1 - (p - 0.8) * 1.6 : 1) * fall, brk = smooth(0.5, 0.86, p), sd = wv.seed[k];
+    for (let sx = 0; sx < W; sx++) {
+      const x = sx + cam, nn = N(nSea, (x * 0.45 + sd * 11) | 0, sd) / 255, side = 0.4 + 0.6 * smooth(0.1, 0.55, nn + brk * 0.4);
+      const yb = Math.round(crestY(k, x)), h = Math.round(wv.h[k] * grow * side * (shelter[x] * 0.5 + 0.5)); if (h < 1) continue;
+      // the wave peels: each stretch of the crest breaks at its own moment, and foam falls in clumps, not as a belt
+      const peel = clamp(brk * 2.1 - N(nSea2, (x * 0.6 + sd * 23) | 0, sd * 5) / 255 * 1.25, 0, 1);
+      const clump = N(nRock, x + sd * 3 + (tick >> 4), (tick >> 3) + sd) / 255, fall2 = peel * h * (0.35 + clump * 0.85);
+      for (let j = 0; j <= h; j++) {                                    // j = 0 base, h = crest
+        const y = yb - j; if (y <= (wv.R[k] > 90 ? 14 : HZ) || y >= H) continue; const i = y * WW + x; if (landI[i] && (landG[i] > yb || landG[i] > yb - 3 && landG[i] - y > 1)) continue;
+        const u = j / h, b = bay(sx, y), top = h - j, f = N(lace2, x + (tick >> 3), (j * 3 - tick * 0.4) | 0);
+        let c;
+        if (peel > 0.04 && top <= fall2) c = top < 1 + fall2 * 0.34 || f < 26 ? R_FOAM + 1 : f > 150 && top > fall2 * 0.7 ? R_SEA + 4 : R_FOAM;
+        else { const l = (u < 0.2 ? 0.2 : 0.9 + u * u * 3.1) + p * 1.15 + b * 0.0625; c = R_SEA + clamp(l | 0, 0, 5); if (j === h && p > 0.22) c = nn > 0.42 ? (p > 0.45 ? R_FOAM + 1 : R_SEA + 4) : c; }
+        fb[y * W + sx] = c;
+      }
+      if (yb + 1 < H && yb > HZ) for (let q = 1; q <= (h > 5 ? 2 : 1); q++) { const i = (yb + q) * WW + x; if (landI[i] || yb + q >= H) break;
+        if (peel > 0.6 && p > 0.6) { if (N(lace, x + (tick >> 2), q * 9 + sd) < 60 - q * 12) fb[(yb + q) * W + sx] = R_FOAM; } else if (h > 2 && bay(sx, yb + q) < 12 - q * 5) fb[(yb + q) * W + sx] = R_SEA + (p > 0.5 ? 2 : 1); }
+    }
+  }
+}
+
+/* =============================================================================
+   SPRITES: built once at load from parts + pose numbers, then outlined and rim-lit.
+   Every frame exists twice (facing right / left) so the rim light stays on the side the light comes from.
+   Anchor = the point between the feet.
+   ============================================================================= */
+const NONE = 255;
+const KEYS = { K: C.HOOD, k: C.HOOD + 1, N: C.INK, R: C.RED + 1, r: C.RED, o: C.RED + 2, W: C.WHI + 2, w: C.WHI + 1, v: C.WHI, B: C.BACK + 2, b: C.BACK + 1, d: C.BACK, P: C.LEG,
+  c: C.CH + 3, C: C.CH + 2, s: C.CH + 1, S: C.CH, g: C.GUL + 1, G: C.GUL, y: C.GOLD + 2, Y: C.GOLD + 1, O: C.GOLD, i: C.OUT };
+function stamp(rows, x, y) { x = Math.round(x); y = Math.round(y); for (let j = 0; j < rows.length; j++) for (let i = 0; i < rows[j].length; i++) { const c = KEYS[rows[j][i]]; if (c !== undefined) px(x + i, y + j, c); } }
+function finish(buf, w, h, outline, rim) {     // rim = colour for lit upper-right edges, or -1
+  const m = new Uint8Array(w * h); for (let i = 0; i < m.length; i++) m[i] = buf[i] !== NONE ? 1 : 0;
+  const at = (x, y) => x >= 0 && y >= 0 && x < w && y < h && m[y * w + x];
+  if (rim >= 0) for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y * w + x; if (m[i] && !at(x, y - 1) && at(x, y + 1) && at(x, y + 2) && at(x - 1, y) && (buf[i] === C.HOOD)) buf[i] = rim; }
+  if (outline >= 0) for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (!m[y * w + x] && (at(x - 1, y) || at(x + 1, y) || at(x, y - 1) || at(x, y + 1))) buf[y * w + x] = outline;
+}
+// draw(face) paints a right-facing sprite; we mirror it, then outline and light both
+function sprite(w, h, ox, oy, outline, rim, draw, after) {
+  const R = new Uint8Array(w * h).fill(NONE), L = new Uint8Array(w * h).fill(NONE);
+  target(R, w, h); draw(); finish(R, w, h, outline, rim); if (after) after();
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) L[y * w + (w - 1 - x)] = R[y * w + x];
+  target(fb, W, H); return { w, h, ox, oy, R, L };
+}
+
+/* ---------- the parent: hooded plover ---------- */
+const A_BODY = [
+  '....bBBBBBb.....',
+  '..bBBBBBBBBBw...',
+  '.bBBbBBBbBBBKWW.',
+  'dbBbBBBbBBBKKWWW',
+  'ddbbbBbbbbbKWWWW',
+  '.dddbbbbbbwWWWWW',
+  '...wwWWWWWWWWWw.',
+  '....vwwWWWWwwv..',
+  '......vvwwvv....'];
+const A_HEAD = [
+  '...KKKK....',
+  '..KKKKKK...',
+  '.KKKKRRKK..',
+  '.KKKKRNKRRo.',
+  '.KKKKKKKRRNN',
+  '..KKKKKK...',
+  '..WWWWWW...',
+  '..wWWWWW...'];
+const A_HEADSHUT = A_HEAD.slice(); A_HEADSHUT[2] = '.KKKKKKKK..'; A_HEADSHUT[3] = '.KKKKRRKRRo.';
+const A_HEADCRY = A_HEAD.slice(); A_HEADCRY[3] = '.KKKKRNKRRRo'; A_HEADCRY[4] = '.KKKKKKK....'; A_HEADCRY[5] = '..KKKKKRRN..';
+const A_HEADDOWN = [
+  '..KKKKK..',
+  'WKKKKKKK.',
+  'WWKKRRKKK',
+  'WWKKRNKKK',
+  '.WWKKKKK.',
+  '...KKRR..',
+  '....KRR..',
+  '.....NN..'];
+const AW = 36, AH = 34, AX = 16, AY = 29;
+const LEGF = [[3, 0, -3, 0], [1, 0, -1, 2], [-1, 0, 1, 3], [-3, 0, 3, 1], [-1, 2, 1, 0], [1, 3, -1, 0]];   // foot dx/lift for near and far leg
+function legs(hx, hy, f, y0) {      // drawn after the outline pass so they stay one pixel thin
+  const q = LEGF[f]; line(hx + 2, hy, hx + 2 + q[2], y0 - q[3], C.RED, 1); px(hx + 3 + q[2], y0 - q[3], C.RED); line(hx - 1, hy, hx - 1 + q[0], y0 - q[1], C.LEG, 1); px(hx + q[0], y0 - q[1], C.LEG);
+}
+function wing(x, y, a, len, wide) { // spread wing seen from the side; a: +1 up .. -1 down
+  const tx = x - 5, ty = y - a * len; poly([x + wide, y + 1, x - wide, y + 1, tx - 5, ty + a * 2, tx + 2, ty, x + wide - 1, y - a * len * 0.55], C.BACK + 1);
+  poly([x + wide - 2, y, x - wide + 2, y, tx - 1, ty + a * 5, x + wide - 3, y - a * len * 0.4], C.WHI + 2); line(tx - 5, ty + a * 2, tx + 2, ty, C.HOOD, 2); line(tx + 2, ty, x + wide - 1, y - a * len * 0.55, C.HOOD + 1, 1);
+}
+function adult(o) {
+  const by = 14 + (o.bob || 0), hx = 16 + (o.hx || 0), hy = 7 + (o.hy || 0), bx = 7 + (o.bx || 0);
+  return sprite(AW, AH, AX, AY, C.OUT, C.HOOD + 1, () => {
+    if (o.wa !== undefined) wing(bx + 11, by + 3, o.wa, o.wl || 11, 4);
+    if (o.lowWing) poly([bx + 2, by + 4, bx + 9, by + 3, bx + 1, by + 13, bx - 6, by + 14], C.BACK + 1), line(bx - 6, by + 14, bx + 1, by + 13, C.WHI + 2, 1);
+    if (o.neck !== 0) for (let i = 0; i <= 4; i++) { const k = i / 4; ellipse(lerp(bx + 11, hx + 4, k), lerp(by + 3, hy + 5, k), 2.4, 2, C.WHI + 2); }
+    stamp(A_BODY, bx, by); stamp(o.down ? A_HEADDOWN : o.cry ? A_HEADCRY : o.shut ? A_HEADSHUT : A_HEAD, hx, hy);
+    if (o.wa !== undefined) wing(bx + 7, by + 3, o.wa, o.wl || 13, 5);
+  }, () => { if (o.leg !== undefined) legs(bx + 8, by + 9, o.leg, AY); if (o.tuck) { line(bx + 6, by + 8, bx + 1, by + 10, C.LEG, 1); line(bx + 8, by + 9, bx + 3, by + 11, C.LEG, 1); } });
+}
+const SP = {
+  idle: [adult({ leg: 1 }), adult({ leg: 1, bob: 1, hy: 1 })],
+  run: [0, 1, 2, 3, 4, 5].map(i => adult({ leg: i, bob: i % 3 === 0 ? 0 : -1, hx: [1, 2, 1, 0, 1, 2][i], hy: i % 3 === 0 ? 0 : -1 })),
+  peck: [adult({ leg: 1, hx: 3, hy: 5, bob: 1 }), adult({ leg: 1, hx: 4, hy: 13, bob: 1, down: 1 })],
+  fly: [adult({ wa: 1, tuck: 1, hx: 2, hy: 3 }), adult({ wa: 0.25, tuck: 1, hx: 2, hy: 2, bob: 1 }), adult({ wa: -0.8, tuck: 1, hx: 2, hy: 1 })],
+  cry: [adult({ leg: 1, cry: 1, lowWing: 1, hy: -1, bob: 2 }), adult({ leg: 1, cry: 1, lowWing: 1, hy: 0, bob: 3, bx: 1 })],
+  daze: [adult({ shut: 1, bob: 6, hy: 5, hx: 1 }), adult({ shut: 1, bob: 6, hy: 4, hx: 2, wa: -0.3, wl: 7 })],
+  brood: [adult({ bob: 5, hy: 5 }), adult({ bob: 6, hy: 6 })],
+};
+/* ---------- chicks, three sizes ---------- */
+const CH0 = ['...sCs...', '..CcCsC..', '.sCCsCNC.', '.CcCCCCss', 'sCCsCCw..', 'CcCCCwWw.', '.CCwWWWw.', '..wWWWw..'];
+const CH1 = ['.....sCCs...', '....CcCsCC..', '....CCsCNCs.', '....CCCCCCsS', '..sCCcwwww..', '.CcCsCCwWWw.', 'sCCCCsCCWWw.', 'sCsCCCwWWWw.', '.sCwWWWWWw..', '...wWWWWw...'];
+const CH2 = ['........bsBb...', '.......bBBBBb..', '.......BBBRNBrr', '.......bBBBBBSN', '...bBBBBwWWWw..', '.bBBbBBBbwWWWw.', 'dbBBBbBBBBWWWw.', 'dddbbBBbbwWWWw.', '..dwwWWWWWWWw..', '....vwWWWWwv...'];
+const FL0 = ['..CcsCC..', 'sCCsCCNCs', 'CcCCsCCCC'], FL1 = ['...sCCsC....', '.CcCsCcCNCs.', 'sCCCsCCCCCCs', 'CsCcCCsCcCCC'], FL2 = ['....bBbB.......', '..bBBsBBBbBNB..', 'dbBBbBBsBBBBBs.', 'ddbBsBbBBwBBww.'];
+const CHF = [FL0, FL1, FL2], CHD = [CH0, CH1, CH2], CHW = [9, 12, 15], CHH = [8, 10, 10], CHL = [3, 4, 5];
+function chick(sz, o) {
+  const w = CHW[sz] + 12, h = 26, ox = 6 + (CHW[sz] >> 1), oy = 22, L = o.flat ? 0 : CHL[sz], by = oy - L - CHH[sz] + (o.bob || 0);
+  return sprite(w, h, ox, oy, sz === 2 ? C.OUT : C.CH, -1, () => {
+    if (o.flat) { stamp(CHF[sz], 6, oy - CHF[sz].length); return; }
+    if (o.wa !== undefined && sz === 2) wing(ox + 1, by + 5, o.wa, 9, 3);
+    stamp(CHD[sz], 6, by);
+    if (o.wa !== undefined) { if (sz === 2) wing(ox - 2, by + 5, o.wa, 11, 4); else { line(ox - 1, by + CHH[sz] - 4, ox - 5, by + CHH[sz] - 4 - o.wa * 4, C.CH + 1, 2); } }
+    if (o.dip) { for (let i = 0; i < 3; i++) px(ox + 4 + i, oy - 1 - (2 - i), C.CH); }
+  }, () => { if (L && !o.nolegs) { const q = LEGF[o.leg || 0], k = sz === 0 ? 0.5 : 0.7, y1 = by + CHH[sz]; line(ox - 1, y1, ox - 1 + Math.round(q[0] * k), oy - Math.round(q[1] * k), C.CH, 1); line(ox + 1, y1, ox + 1 + Math.round(q[2] * k), oy - Math.round(q[3] * k), C.CH, 1); } });
+}
+const CS = [0, 1, 2].map(z => ({
+  idle: [chick(z, { leg: 1 }), chick(z, { leg: 1, bob: 1 })],
+  run: [0, 1, 2, 3, 4, 5].map(i => chick(z, { leg: i, bob: i % 3 === 0 ? 0 : -1 })),
+  eat: [chick(z, { leg: 1, bob: 2, dip: 1 }), chick(z, { leg: 1, bob: 1 })],
+  flat: [chick(z, { flat: 1 })],
+  flap: [chick(z, { wa: 1, nolegs: 1 }), chick(z, { wa: -0.6, nolegs: 1 })],
+}));
+/* ---------- silver gull ---------- */
+const GW = 54, GH = 44, GX = 26, GY = 27;
+function gullBody(x, y, dive) {
+  poly([x - 8, y - 2, x - 17, y - 1, x - 18, y + 2, x - 7, y + 3], C.WHI + 2); line(x - 17, y, x - 12, y + 1, C.WHI, 1);
+  ellipse(x, y, 10, 4.4, C.WHI + 2); for (let i = -8; i < 8; i++) { px(x + i, y + 3, C.WHI + 1); if (Math.abs(i) < 6) px(x + i, y + 4, C.WHI); }
+  const hx = x + 11, hy = y - 3 + (dive ? 3 : 0); ellipse(hx, hy, 3.6, 3.2, C.WHI + 2); ellipse(x + 7, y - 1, 4, 3, C.WHI + 2);
+  line(hx + 3, hy, hx + 7, hy + 1, C.RED + 1, 2); px(hx + 7, hy + 2, C.RED); px(hx + 1, hy - 1, C.INK); px(hx, hy - 1, C.RED + 1);
+}
+function gullWing(x, y, a, far) {
+  const L = 19, tx = x - 6 - Math.abs(a) * 1, ty = y - a * L, mx = x - 1, my = y - a * L * 0.55 - 2, col = far ? C.GUL : C.GUL + 1;
+  poly([x + 5, y + 1, x - 6, y + 2, mx - 9, my + 3, tx - 8, ty + a * 1, tx + 1, ty, mx + 5, my], col); line(x + 5, y, mx + 5, my, C.WHI + 1, 1);
+  poly([tx - 8, ty + a * 1, tx + 1, ty, tx + 3, ty + a * 5, tx - 6, ty + a * 6], C.INK); px(tx - 3, ty + a * 2, C.WHI + 2); px(tx - 2, ty + a * 2, C.WHI + 2);
+}
+function gull(o) { return sprite(GW, GH, GX, GY, C.OUT, -1, () => { if (o.up) { // head-first in the sand
+      ellipse(26, 17, 5, 8.5, C.WHI + 2); for (let i = 0; i < 12; i++) px(23, 12 + i, C.WHI + 1); poly([22, 10, 30, 10, 28, 2, 24, 2], C.WHI + 2); poly([20, 14, 23, 13, 23, 24, 17, 26], C.GUL + 1); poly([29, 13, 33, 14, 36, 26, 30, 24], C.GUL + 1); rect(16, 24, 3, 3, C.INK); rect(34, 24, 3, 3, C.INK);
+      line(24, 9, 20 + o.k, 3, C.RED + 1, 1); line(28, 9, 33 - o.k, 4, C.RED + 1, 1); return; }
+    gullWing(30, 20, o.a * 0.9, 1); gullBody(26, 22, o.dive); if (o.legs) { line(22, 26, 24, 30, C.RED + 1, 1); line(25, 26, 27, 30, C.RED + 1, 1); } gullWing(25, 20, o.a, 0); }); }
+const GS = { flap: [gull({ a: 0.95 }), gull({ a: 0.4 }), gull({ a: -0.45 }), gull({ a: 0.2 })], glide: [gull({ a: 0.3 })], dive: [gull({ a: 0.75, dive: 1, legs: 1 })], carry: [gull({ a: 0.95, legs: 1 }), gull({ a: -0.45, legs: 1 })], face: [gull({ up: 1, k: 0 }), gull({ up: 1, k: 3 })] };
+/* ---------- distant birds for the ending, food, hazards, icons ---------- */
+const FAR_A = [['K...K', '.KWK.', '..w..'], ['.....', 'KKWKK', '..w..']], FAR_B = [['K.K', '.K.'], ['...', 'KKK']];
+const small = rows => sprite(rows[0].length + 2, rows.length + 2, (rows[0].length + 2) >> 1, rows.length + 1, -1, -1, () => stamp(rows, 1, 1));
+const outl = rows => sprite(rows[0].length + 2, rows.length + 2, (rows[0].length + 2) >> 1, rows.length + 1, C.OUT, -1, () => stamp(rows, 1, 1));
+const FS = { a: FAR_A.map(small), b: FAR_B.map(small),
+  hop: [outl(['.oY.', 'oYYy', 'r.r.']), outl(['oYYy', '.r.r'])], worm: [outl(['.oo..', 'oRro.', 'R..oo']), outl(['..oo.', '.orRo', 'oo..R'])], pipi: [outl(['.yYyY.', 'yYyYyO', 'YyYyOO', '.OOOO.'])] };
+KEYS.u = C.BLU; KEYS.U = C.BLU + 1; KEYS.x = C.BLU + 2; KEYS.p = C.PINK;
+const BLUEB = [outl(['..xUU..', '.xUUUu.', 'xxUUUUu', '.uuuuu.']), outl(['..xU...', '.xxUUu.', 'xUUUUUu', '.uuuuu.'])];
+const ICON = { heart: outl(['.pp.pp.', 'ppppppp', '.ppppp.', '..ppp..', '...p...']), bang: outl(['RR', 'RR', 'RR', 'oo', '..', 'RR']), arrow: outl(['..YYY..', '..YYY..', 'yYYYYYO', '.yYYYO.', '..yYO..', '...O...']), z: outl(['www', '.w.', 'www']) };
+
+/* =============================================================================
+   AUDIO: everything synthesised. The surf is filtered noise driven by the simulated sea, so what you hear
+   coming is what is coming.
+   ============================================================================= */
+const store = { get(k, d) { try { const v = localStorage.getItem('swash.' + k); return v === null ? d : v; } catch (_) { return d; } }, set(k, v) { try { localStorage.setItem('swash.' + k, v); } catch (_) {} } };
+let AC = null, master = null, musicBus = null, sfxBus = null, noiseBuf = null, muted = store.get('mute', '0') === '1';
+const amb = { low: null, hiss: null, rain: null, wind: null, lowF: null, drone: null };
+function initAudio() {
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  const X = window.AudioContext || window.webkitAudioContext; if (!X) return;
+  try { AC = new X(); } catch (_) { return; }
+  const comp = AC.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 5; comp.connect(AC.destination);
+  master = AC.createGain(); master.gain.value = muted ? 0 : 0.9; master.connect(comp);
+  musicBus = AC.createGain(); musicBus.gain.value = 0.5; musicBus.connect(master); sfxBus = AC.createGain(); sfxBus.gain.value = 0.85; sfxBus.connect(master);
+  noiseBuf = AC.createBuffer(1, AC.sampleRate * 2, AC.sampleRate); const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const bed = (type, f, q) => { const s = AC.createBufferSource(); s.buffer = noiseBuf; s.loop = true; s.loopStart = Math.random(); const fl = AC.createBiquadFilter(); fl.type = type; fl.frequency.value = f; fl.Q.value = q; const g = AC.createGain(); g.gain.value = 0; s.connect(fl); fl.connect(g); g.connect(master); s.start(0, Math.random()); return [g, fl]; };
+  let b = bed('lowpass', 420, 0.4); amb.low = b[0].gain; amb.lowF = b[1].frequency; b = bed('bandpass', 3000, 0.5); amb.hiss = b[0].gain; b = bed('highpass', 5200, 0.3); amb.rain = b[0].gain; b = bed('bandpass', 420, 2.2); amb.wind = b[0].gain;
+  const o = AC.createOscillator(); o.type = 'sawtooth'; o.frequency.value = 36; const f = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 110; const g = AC.createGain(); g.gain.value = 0; o.connect(f); f.connect(g); g.connect(master); o.start(); amb.drone = g.gain;
+  mus.next = AC.currentTime + 0.1; mus.i = 0;
+}
+function setMuted(m) { muted = m; store.set('mute', m ? '1' : '0'); if (master) master.gain.setTargetAtTime(m ? 0 : 0.9, AC.currentTime, 0.03); }
+function ambience(rain, wind, drone, duck) {
+  if (!AC) return; const t = AC.currentTime, s = SEA[SURF], f = SEA[FIZZ], k = duck ? 0.35 : 1;
+  amb.low.setTargetAtTime((0.05 + s * 0.42) * k, t, 0.12); amb.lowF.setTargetAtTime(260 + s * 620, t, 0.15); amb.hiss.setTargetAtTime((0.008 + f * 0.075) * k, t, 0.15);
+  amb.rain.setTargetAtTime(rain * 0.035 * k, t, 0.5); amb.wind.setTargetAtTime(wind * 0.16 * k, t, 0.4); amb.drone.setTargetAtTime(drone * 0.5 * k, t, 0.4);
+}
+function tone(type, f0, f1, dur, vol, delay, bus) {
+  if (!AC || muted) return; const t = AC.currentTime + (delay || 0), o = AC.createOscillator(), g = AC.createGain(); o.type = type; o.frequency.setValueAtTime(f0, t); if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + Math.min(0.012, dur * 0.2)); g.gain.exponentialRampToValueAtTime(0.0008, t + dur); o.connect(g); g.connect(bus || sfxBus); o.start(t); o.stop(t + dur + 0.02);
+}
+function hiss(type, f0, f1, q, dur, vol, delay, bus) {
+  if (!AC || muted) return; const t = AC.currentTime + (delay || 0), s = AC.createBufferSource(), fl = AC.createBiquadFilter(), g = AC.createGain(); s.buffer = noiseBuf; fl.type = type; fl.Q.value = q; fl.frequency.setValueAtTime(f0, t); fl.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0008, t + dur); s.connect(fl); fl.connect(g); g.connect(bus || sfxBus); s.start(t, Math.random() * 1.5, dur + 0.05);
+}
+const PENTA = new Float32Array([587.3, 659.3, 740, 880, 987.8, 1174.7, 1318.5, 1480, 1760]);
+const sfx = {
+  peck(c) { hiss('bandpass', 1800, 900, 2, 0.05, 0.35, 0); tone('triangle', PENTA[Math.min(8, c)], PENTA[Math.min(8, c)], 0.16, 0.22, 0.02); },
+  gold(c) { sfx.peck(c); tone('sine', PENTA[Math.min(8, c)] * 2, PENTA[Math.min(8, c)] * 2, 0.35, 0.12, 0.07); tone('sine', PENTA[Math.min(8, c + 2)] * 2, PENTA[Math.min(8, c + 2)] * 2, 0.4, 0.1, 0.14); },
+  eat() { tone('sine', 2300, 3100, 0.05, 0.1, 0); tone('sine', 2700, 3500, 0.06, 0.1, 0.07); },
+  peep() { tone('sine', rr(3000, 3500), 2500, 0.08, 0.05, 0); },
+  call() { tone('sine', 1500, 2050, 0.13, 0.2, 0); tone('sine', 1500, 2050, 0.13, 0.16, 0.16); },
+  hush() { tone('sine', 1900, 1150, 0.22, 0.2, 0); },
+  flutter() { for (let i = 0; i < 4; i++) hiss('bandpass', 900, 500, 1.2, 0.06, 0.28, i * 0.055); },
+  splash() { hiss('lowpass', 2600, 500, 0.6, 0.35, 0.5, 0); hiss('highpass', 3000, 5000, 0.5, 0.25, 0.14, 0.04); },
+  swept() { sfx.splash(); tone('sine', 3300, 1500, 0.4, 0.14, 0.05); },
+  rescue() { tone('triangle', 740, 740, 0.12, 0.2, 0); tone('triangle', 880, 880, 0.12, 0.2, 0.09); tone('triangle', 1174.7, 1174.7, 0.3, 0.22, 0.18); },
+  lost() { tone('triangle', 587, 560, 0.25, 0.2, 0); tone('triangle', 494, 470, 0.25, 0.2, 0.22); tone('triangle', 392, 350, 0.6, 0.2, 0.44); },
+  gull() { for (let i = 0; i < 3; i++) { tone('sawtooth', 1250 - i * 60, 820, 0.2, 0.075, i * 0.24); tone('square', 1900 - i * 90, 1230, 0.18, 0.025, i * 0.24); } },
+  dive() { hiss('bandpass', 700, 2600, 1.5, 0.5, 0.25, 0); tone('sawtooth', 1500, 900, 0.32, 0.08, 0); },
+  thud() { hiss('lowpass', 900, 120, 0.8, 0.22, 0.8, 0); tone('sine', 150, 50, 0.2, 0.5, 0); },
+  bonk() { tone('square', 420, 170, 0.12, 0.16, 0); hiss('bandpass', 1500, 700, 1, 0.1, 0.4, 0); },
+  sting() { tone('sawtooth', 900, 2400, 0.12, 0.1, 0); tone('square', 2400, 700, 0.25, 0.07, 0.1); },
+  thunder(d) { hiss('lowpass', 900, 60, 0.4, 2.6, 0.95, d); hiss('lowpass', 2600, 200, 0.4, 0.3, 0.4, d); },
+  clear() { const n = [587.3, 740, 880, 1174.7]; for (let i = 0; i < 4; i++) { tone('triangle', n[i], n[i], 0.35, 0.2, i * 0.11); tone('sine', n[i] * 2, n[i] * 2, 0.3, 0.06, i * 0.11); } },
+  start() { tone('triangle', 587.3, 587.3, 0.12, 0.2, 0); tone('triangle', 880, 880, 0.3, 0.22, 0.1); },
+};
+/* ---------- MUSIC: a 6/8 shanty for marimba, bass and whistle. Storm tides switch to the minor loop. ---------- */
+const mus = { next: 0, i: 0, mode: 0, on: 1 };   // mode 0 title (bare), 1 day, 2 squall, 3 storm, 4 ending
+const hz = n => 440 * Math.pow(2, (n - 69) / 12);
+// chords as [bass, three upper notes]
+const CH_DAY = [[38, 62, 66, 69], [37, 61, 64, 69], [35, 62, 66, 71], [31, 59, 62, 67], [38, 62, 66, 69], [33, 61, 64, 69], [31, 59, 62, 67], [33, 61, 64, 67],
+  [35, 62, 66, 71], [31, 59, 62, 67], [38, 62, 66, 69], [33, 61, 64, 69], [35, 62, 66, 71], [31, 62, 67, 71], [33, 61, 64, 67], [38, 62, 66, 69]];
+const CH_STORM = [[35, 62, 66, 71], [35, 62, 66, 71], [31, 59, 62, 67], [31, 59, 62, 67], [28, 59, 64, 67], [28, 59, 64, 67], [30, 58, 61, 66], [30, 58, 61, 66]];
+const TUNE = [78, 0, 0, 81, 0, 78, 76, 0, 0, 73, 0, 76, 74, 0, 0, 78, 0, 74, 71, 0, 74, 79, 0, 0, 78, 0, 0, 81, 0, 86, 85, 0, 0, 81, 0, 76, 79, 0, 78, 76, 0, 74, 76, 0, 0, 0, 0, 0,
+  74, 76, 78, 83, 0, 81, 79, 0, 78, 74, 0, 0, 78, 79, 81, 86, 0, 85, 81, 0, 0, 76, 0, 0, 83, 0, 81, 78, 0, 74, 79, 0, 81, 83, 0, 86, 85, 0, 83, 81, 0, 79, 78, 0, 0, 74, 0, 0];
+const TUNE_S = [71, 0, 0, 0, 0, 0, 78, 0, 76, 74, 0, 0, 79, 0, 0, 0, 0, 78, 74, 0, 0, 0, 0, 0, 76, 0, 0, 0, 0, 74, 71, 0, 0, 0, 0, 0, 73, 0, 0, 78, 0, 0, 82, 0, 0, 0, 0, 0];
+const ARP = [1, 2, 3, 2, 3, 2];
+function marimba(n, v, t) { const o = AC.createOscillator(), p = AC.createOscillator(), g = AC.createGain(), h = AC.createGain(), f = hz(n); o.frequency.value = f; p.frequency.value = f * 4; g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.0008, t + 0.42); h.gain.setValueAtTime(v * 0.35, t); h.gain.exponentialRampToValueAtTime(0.0005, t + 0.09); o.connect(g); p.connect(h); g.connect(musicBus); h.connect(musicBus); o.start(t); p.start(t); o.stop(t + 0.45); p.stop(t + 0.1); }
+function whistle(n, v, dur, t) { const o = AC.createOscillator(), l = AC.createOscillator(), lg = AC.createGain(), g = AC.createGain(); o.type = 'triangle'; o.frequency.value = hz(n); l.frequency.value = 5.2; lg.gain.value = hz(n) * 0.006; l.connect(lg); lg.connect(o.frequency); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(v, t + 0.035); g.gain.setTargetAtTime(0, t + dur * 0.8, 0.07); o.connect(g); g.connect(musicBus); o.start(t); l.start(t); o.stop(t + dur + 0.4); l.stop(t + dur + 0.4); }
+function bass(n, v, dur, t) { const o = AC.createOscillator(), g = AC.createGain(); o.type = 'triangle'; o.frequency.value = hz(n); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(v, t + 0.012); g.gain.exponentialRampToValueAtTime(0.001, t + dur); o.connect(g); g.connect(musicBus); o.start(t); o.stop(t + dur + 0.02); }
+function pad(c, v, dur, t) { for (let i = 1; i < 4; i++) { const o = AC.createOscillator(), g = AC.createGain(); o.type = 'sine'; o.frequency.value = hz(c[i] - 12) * (1 + (i - 2) * 0.002); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(v, t + dur * 0.4); g.gain.linearRampToValueAtTime(0, t + dur * 1.1); o.connect(g); g.connect(musicBus); o.start(t); o.stop(t + dur * 1.15); } }
+function setMusic(m) { if (mus.mode !== m) { mus.mode = m; mus.i = 0; } }
+function stepMusic() {
+  if (!AC || AC.state !== 'running') return; if (mus.next < AC.currentTime - 0.3) mus.next = AC.currentTime + 0.05;
+  while (mus.next < AC.currentTime + 0.16) {
+    const m = mus.mode, storm = m === 3, sp = m === 0 ? 0.27 : m === 1 ? 0.215 : m === 2 ? 0.2 : m === 3 ? 0.178 : 0.25, ch = storm ? CH_STORM : CH_DAY, bar = ((mus.i / 6) | 0) % ch.length, st = mus.i % 6, c = ch[bar], t = mus.next;
+    if (mus.on && !muted) {
+      marimba(c[ARP[st]] + (m === 2 ? 0 : 0), (st === 0 || st === 3 ? 0.17 : 0.095) * (m === 0 ? 0.8 : 1), t);
+      if (st === 0) { pad(c, storm ? 0.05 : 0.04, sp * 6, t); bass(c[0] + 12, 0.3, sp * 3, t); if (m >= 1) bass(c[0], 0.25, sp * 2.5, t); }
+      if (m >= 1 && st === 3) bass(c[0] + (storm ? 12 : 19), 0.2, sp * 2, t);
+      if (storm && (st === 2 || st === 5)) bass(c[0] + 12, 0.16, sp, t);
+      if (m >= 1 && m < 4) { if (st === 3 || (storm && st === 0)) hiss('highpass', 6000, 7000, 0.4, 0.07, storm ? 0.16 : 0.09, t - AC.currentTime, musicBus); else if (st % 2 === 1 || storm) hiss('highpass', 8000, 9000, 0.4, 0.03, 0.05, t - AC.currentTime, musicBus); }
+      if (storm && (st === 0 || (st === 3 && bar % 2))) { const o = AC.createOscillator(), g = AC.createGain(); o.frequency.setValueAtTime(120, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.14); g.gain.setValueAtTime(0.42, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.22); o.connect(g); g.connect(musicBus); o.start(t); o.stop(t + 0.24); }
+      const T = storm ? TUNE_S : TUNE, k = mus.i % (T.length * (m === 4 ? 1 : 2)), n = k < T.length ? T[k] : 0;    // the whistle plays every other time round
+      if (n && m !== 0) { let len = 1; while (len < 6 && k + len < T.length && !T[k + len]) len++; whistle(n, storm ? 0.06 : 0.085, sp * len, t); }
+      if (m === 0 && n && st % 3 === 0) whistle(n, 0.05, sp * 3, t);
+    }
+    mus.i++; mus.next += sp;
+  }
+}
+
+/* =============================================================================
+   GAME STATE
+   ============================================================================= */
+const MD_TITLE = 0, MD_PLAY = 1, MD_CLEAR = 2, MD_OVER = 3, MD_END = 4;
+const STAGES = [
+  { name: 'SLACK WATER', sub: 'FOLLOW THE WAVE OUT. PECK THE BUBBLES.', mood: M_CALM, size: 0, need: 9, gap: 6.6, lo: 20, hi: 31, big: 44, bigN: 4, tide: 0, gull: 0, rain: 0, wind: 0, blue: 0, bolt: 0, mus: 1 },
+  { name: 'OPPORTUNISTS', sub: 'GULL ABOUT. HOLD FREEZE TO HIDE THE CHICKS.', mood: M_CALM, size: 0, need: 12, gap: 6.4, lo: 22, hi: 36, big: 50, bigN: 4, tide: 1, gull: 12, rain: 0, wind: 0, blue: 0, bolt: 0, mus: 1 },
+  { name: 'SQUALL', sub: 'THE WIND BRINGS BLUEBOTTLES. DO NOT EAT THEM.', mood: M_SQUALL, size: 1, need: 14, gap: 5.9, lo: 26, hi: 42, big: 56, bigN: 3, tide: 2, gull: 17, rain: 34, wind: 1, blue: 2, bolt: 0, mus: 2 },
+  { name: 'THUNDERHEAD', sub: 'BIG SETS. WATCH THE HORIZON.', mood: M_THUNDER, size: 1, need: 16, gap: 5.4, lo: 28, hi: 46, big: 66, bigN: 3, tide: 3, gull: 13, rain: 60, wind: 0.6, blue: 1, bolt: 7, mus: 3 },
+  { name: 'KING TIDE', sub: 'LAST ONE. STAY NEAR THE ROCKS.', mood: M_THUNDER, size: 2, need: 16, gap: 5.2, lo: 30, hi: 46, big: 68, bigN: 3, tide: 6, gull: 15, rain: 70, wind: 0.8, blue: 1, bolt: 5, mus: 3 },
+];
+const NAMES = ['PIP', 'DOT', 'CHIP'], BAND = [C.GOLD + 1, C.PINK, C.BLU + 1];
+const LOSTMSG = ['PIP WASHED ROUND THE POINT', 'DOT WASHED ROUND THE POINT', 'CHIP WASHED ROUND THE POINT'], TAKENMSG = ['THE GULL DROPPED PIP ROUND THE POINT', 'THE GULL DROPPED DOT ROUND THE POINT', 'THE GULL DROPPED CHIP ROUND THE POINT'];
+const BACKMSG = ['PIP WALKED HOME. WILL NOT DISCUSS IT.', 'DOT IS BACK. DOT SAW A CRAB.', 'CHIP IS BACK AND SMELLS OF KELP.'];
+const S = { mode: MD_TITLE, t: 0, stage: 0, score: 0, hi: +store.get('hi', 0) || 0, best: +store.get('stage', 0) || 0, newHi: 0, combo: 0, comboT: 0, stop: 0, shake: 0, paused: 0, card: 0,
+  waveT: 1, waveN: 0, nextR: 30, gullT: 9, boltT: 5, flash: 0, boltX: 0, boltS: 0, msg: '', msgT: 0, msgC: C.UI, freeze: 0, rally: 0, rogue: 0, rogueT: 0, rogueK: -1, sweep: 0, sweeping: 0, wind: 0, dunks: 0, saves: 0, bonks: 0, eaten: 0, bonus: 0, seen: 0, cam: 0, time: 0, demo: 1 };
+const H_WAVE = 1, H_SWEPT = 2, H_GULL = 4, H_CARRY = 8, H_BLUE = 16, H_FULL = 32;
+function say(m, sec, c) { S.msg = m; S.msgT = sec; S.msgC = c === undefined ? C.UI : c; }
+function hint(bit, m, sec) { if (S.seen & bit || S.demo) return; S.seen |= bit; say(m, sec, C.GOLD + 2); }
+
+/* ---------- PARTICLES: pooled struct-of-arrays ---------- */
+const PMAX = 320;
+const P_x = new Float32Array(PMAX), P_y = new Float32Array(PMAX), P_vx = new Float32Array(PMAX), P_vy = new Float32Array(PMAX), P_l = new Float32Array(PMAX), P_m = new Float32Array(PMAX), P_g = new Float32Array(PMAX), P_k = new Uint8Array(PMAX), P_on = new Uint8Array(PMAX);
+const P_free = new Int16Array(PMAX); let P_n = PMAX; for (let i = 0; i < PMAX; i++) P_free[i] = PMAX - 1 - i;
+const PK_WATER = 0, PK_SAND = 1, PK_FEATHER = 2, PK_GOLD = 3, PK_FOAM = 4, PK_STING = 5;
+const P_RAMP = new Uint8Array([C.WHI + 2, C.DROP, R_SEA + 5, R_SEA + 3, R_DRY + 3, R_DRY + 2, R_DRY + 1, R_DRY, C.WHI + 2, C.WHI + 1, C.WHI + 1, C.WHI, C.WHI + 2, C.GOLD + 2, C.GOLD + 1, C.GOLD, R_FOAM + 1, R_FOAM + 1, R_FOAM, R_SEA + 5, C.WHI + 2, C.BLU + 2, C.BLU + 1, C.BLU]);
+function part(k, x, y, vx, vy, life, g) { if (!P_n) return; const i = P_free[--P_n]; P_on[i] = 1; P_k[i] = k; P_x[i] = x; P_y[i] = y; P_vx[i] = vx; P_vy[i] = vy; P_l[i] = 0; P_m[i] = life; P_g[i] = g; }
+function burst(k, x, y, n, v, up, life, g) { for (let i = 0; i < n; i++) { const a = rnd() * 6.283, q = v * (0.3 + rnd() * 0.7); part(k, x + Math.cos(a) * 2, y + Math.sin(a), Math.cos(a) * q, Math.sin(a) * q * 0.6 - up * (0.5 + rnd() * 0.5), life * (0.5 + rnd() * 0.5), g); } }
+function stepParts(dt) { for (let i = 0; i < PMAX; i++) { if (!P_on[i]) continue; P_l[i] += dt; if (P_l[i] >= P_m[i]) { P_on[i] = 0; P_free[P_n++] = i; continue; } P_vy[i] += P_g[i] * dt; if (P_k[i] === PK_FEATHER) { P_vx[i] *= 0.96; P_vy[i] = Math.min(P_vy[i], 14); P_x[i] += Math.sin(P_l[i] * 7 + i) * 0.25; } P_x[i] += P_vx[i] * dt; P_y[i] += P_vy[i] * dt; } }
+/* floating score numbers */
+const NF = 8, F_x = new Float32Array(NF), F_y = new Float32Array(NF), F_t = new Float32Array(NF), F_v = new Int32Array(NF); let F_i = 0;
+function points(v, x, y) { S.score += v; F_i = (F_i + 1) % NF; F_x[F_i] = x; F_y[F_i] = y; F_t[F_i] = 0.9; F_v[F_i] = v; }
+
+/* ---------- THE FAMILY ---------- */
+const A = { x: 200, g: 125, z: 0, vx: 0, vg: 0, face: 1, moving: 0, run: 0, flut: 0, cool: 0, fx: 0, fg: 0, stun: 0, peck: 0, soggy: 0, safe: 0, step: 0, wd: 0 };
+const TRN = 256, TX = new Float32Array(TRN), TG = new Float32Array(TRN); let ti = 0;                 // breadcrumb trail, one crumb per pixel walked
+const CF = 0, CZ = 1, CW = 2, CR = 3, CC = 4, CD = 5, CL = 6, CP = 7;    // follow, freeze, in the water, riding, carried, dropped, lost, panicking
+const mkChick = i => ({ i, x: 0, g: 0, z: 0, vz: 0, st: CF, t: 0, food: 0, face: 1, run: 0, eat: 0, tgt: -1, dawdle: 3 + i * 2, moving: 0, px: 0, pg: 0, wd: 0, hop: 0, tag: 0, t0: 11 });
+const K = [mkChick(0), mkChick(1), mkChick(2)];
+function placeFamily(x, g) { A.x = x; A.g = g; A.vx = A.vg = A.flut = A.stun = A.soggy = A.peck = 0; A.face = 1; for (let i = 0; i < TRN; i++) { TX[i] = x - 20 + i * 20 / TRN; TG[i] = g; } ti = TRN - 1; for (let i = 0; i < 3; i++) { const c = K[i]; c.x = x - 13 * (i + 1); c.g = g + (i - 1) * 3; c.z = 0; c.st = CF; c.t = 0; c.tgt = -1; c.eat = 0; c.tag = 2.5; } }
+
+/* ---------- FOOD (uncovered by the retreating water) and BLUEBOTTLES ---------- */
+const NFOOD = 26, fd = { on: new Uint8Array(NFOOD), x: new Float32Array(NFOOD), g: new Float32Array(NFOOD), k: new Uint8Array(NFOOD), t: new Float32Array(NFOOD), z: new Float32Array(NFOOD), vz: new Float32Array(NFOOD), s: new Uint8Array(NFOOD) };   // on: 1 buried under water, 2 bubbling, 3 pecked out
+const VALUE = new Uint8Array([1, 2, 3]);
+const NBLUE = 6, bl = { on: new Uint8Array(NBLUE), x: new Float32Array(NBLUE), g: new Float32Array(NBLUE) };
+function addFood(x, g, k) { for (let i = 0; i < NFOOD; i++) if (!fd.on[i]) { x = clamp(x, 8, WW - 8); if (landI[(g | 0) * WW + (x | 0)]) return; fd.on[i] = 1; fd.x[i] = x; fd.g[i] = g; fd.k[i] = k; fd.t[i] = 0; fd.z[i] = 0; fd.s[i] = (rnd() * 255) | 0; return; } }
+onTurn = k => {
+  const R = wv.R[k]; if (R > 90) return; const n = 5 + ((R - 18) / 7 | 0), st = STAGES[S.stage];
+  for (let j = 0; j < n; j++) {
+    const x = clamp(A.x + (rnd() + rnd() - 1) * 210, 10, WW - 10) | 0, reach = R * lapOf(k, x) * shelter[x]; if (reach < 10) continue;
+    const q = Math.pow(rnd(), 1.15) * 0.88, g = shore[x] + SEA[TIDE] + 2 + (reach - 5) * q; addFood(x, g, q < 0.3 ? (rnd() < 0.55 ? 2 : 1) : q < 0.62 ? (rnd() < 0.6 ? 1 : 0) : 0);
+  }
+  if (S.mode === MD_PLAY) for (let j = 0; j < st.blue; j++) { const x = clamp(A.x + (rnd() - 0.5) * 260, 14, WW - 14) | 0, g = shore[x] + SEA[TIDE] + R * lapOf(k, x) * shelter[x] * rr(0.45, 0.85); if (g < GMAX - 4 && !landI[(g | 0) * WW + x]) for (let i = 0; i < NBLUE; i++) if (!bl.on[i]) { bl.on[i] = 1; bl.x[i] = x; bl.g[i] = g; break; } }
+};
+onBreak = k => { if (wv.big[k]) { S.shake = Math.max(S.shake, wv.R[k] > 90 ? 2.5 : 1); } };
+
+/* ---------- THE GULL ---------- */
+const U = { st: 0, t: 0, x: 0, g: 0, z: 0, tx: 0, tg: 0, sx: 0, sg: 0, sz: 0, who: -1, dir: 1, a: 0, warn: 0 };   // st: 0 away, 1 circling, 2 dive, 3 carrying, 4 face-plant, 5 leaving
+
+/* ---------- INPUT (merged keyboard / touch / autopilot) ---------- */
+const IN = { x: 0, y: 0, b: 0, aBuf: 0, start: 0 };
+const keys = { left: 0, right: 0, up: 0, down: 0, b: 0 }, tin = { x: 0, y: 0, b: 0 };
+
+/* =============================================================================
+   RULES
+   ============================================================================= */
+function clearField() { fd.on.fill(0); bl.on.fill(0); wv.on.fill(0); U.st = 0; SEA[DRAW] = 0; S.rogue = 0; S.rogueT = 0; S.rogueK = -1; levMax = 3.4; }
+function startStage(n, fresh) {
+  S.demo = 0; S.mode = MD_PLAY; S.t = 0; S.stage = n; S.card = 3.4; S.waveT = 1.6; S.waveN = 0; S.gullT = STAGES[n].gull ? 9 : 1e9; S.boltT = 4; S.combo = 0; S.comboT = 0; S.dunks = 0; S.freeze = 0; S.rally = 0; S.msgT = 0; S.time = 0;
+  clearField(); let back = -1;
+  for (let i = 0; i < 3; i++) { if (K[i].st === CL && !fresh) back = i; K[i].food = 0; }
+  if (fresh) { placeFamily(n === 0 ? 205 : A.x, 138); } else { for (let i = 0; i < 3; i++) if (K[i].st === CL) { K[i].st = CF; K[i].x = A.x + (A.x > 240 ? 60 : -60); K[i].g = 160; K[i].z = 0; K[i].tgt = -1; } }
+  if (back >= 0) { S.lateMsg = BACKMSG[back]; } else S.lateMsg = '';
+  moodTo(STAGES[n].mood); setMusic(STAGES[n].mus); if (n > S.best) { S.best = n; store.set('stage', n); }
+}
+S.lateMsg = '';
+function newGame(stage) { S.score = 0; S.saves = 0; S.bonks = 0; S.eaten = 0; S.newHi = 0; for (let i = 0; i < 3; i++) K[i].st = CF; startStage(stage, 1); sfx.start(); }
+function moodTo(m) { if (m === moodNow && !S.sweeping) return; moodNext = m; loadMood(m, SC2); S.sweeping = 1; S.sweep = 0; }
+function saveHi() { if (S.score > S.hi) { S.hi = S.score; S.newHi = 1; store.set('hi', S.score); } }
+let levMax = 3.4;
+
+function nearWet(x, g) { return tick - wetT[(clamp(g | 0, 0, H - 1)) * WW + clamp(x | 0, 0, WW - 1)] < 200; }
+function print(x, g, big) {
+  const xi = x | 0, gi = g | 0; if (xi < 2 || xi > WW - 3 || gi < 78 || gi > H - 2) return; const i = gi * WW + xi; if (landI[i] || front[xi] > gi) return;
+  mark[i] = 1; if (big) { mark[i - 1] = 1; mark[i + 1 - WW] = 1; }
+}
+const aloft = () => A.flut > 0;
+function stepAdult(dt) {
+  const xi = clamp(A.x | 0, 0, WW - 1); A.wd = front[xi] - A.g; A.safe = Math.max(0, A.safe - dt); A.cool = Math.max(0, A.cool - dt); A.soggy = Math.max(0, A.soggy - dt); if (A.peck > 0) A.peck--;
+  let ix = IN.x, iy = IN.y; const m = Math.hypot(ix, iy); if (m > 1) { ix /= m; iy /= m; }
+  const ground = heightAt(A.x, A.g);
+  if (A.stun > 0) {
+    A.stun -= dt; ix = iy = 0; if (A.wd > 2 && surge[xi]) { A.g += vel[xi] * 0.85; } if (A.stun <= 0) A.safe = 0.9;
+    A.vx *= 0.9; A.vg *= 0.9;
+  } else if (A.flut > 0) {
+    A.flut -= dt; const e = clamp(A.flut / 0.42, 0, 1); A.vx = A.fx * 172; A.vg = A.fg * 118; A.z = ground + Math.sin((1 - e) * Math.PI) * 15;
+    if ((tick & 3) === 0) part(PK_FEATHER, A.x, A.g - A.z - 8, rr(-10, 10), -4, 0.6, 20);
+    if (A.flut <= 0) { A.flut = 0; A.vx *= 0.4; A.vg *= 0.4; if (A.wd > 1) { sfx.splash(); burst(PK_WATER, A.x, A.g, 9, 34, 40, 0.5, 160); } else burst(PK_SAND, A.x, A.g, 6, 24, 14, 0.35, 60); }
+  } else {
+    const wet = A.wd > 1 && A.z < 3 ? 0.62 : 1, sp = (A.soggy > 0 ? 0.8 : 1) * wet, k = Math.min(1, dt * 16);
+    A.vx += (ix * 86 * sp - A.vx) * k; A.vg += (iy * 66 * sp - A.vg) * k;
+    if (IN.aBuf > 0 && A.cool <= 0) { IN.aBuf = 0; A.flut = 0.42; A.cool = 0.95; if (m < 0.2) { A.fx = A.face; A.fg = 0; } else { A.fx = ix; A.fg = iy; } sfx.flutter(); burst(PK_SAND, A.x, A.g, 7, 26, 10, 0.3, 60); }
+  }
+  A.x += (A.vx + S.wind * 9) * dt; A.g += A.vg * dt;
+  A.x = clamp(A.x, 8, WW - 8); const lo = shore[clamp(A.x | 0, 0, WW - 1)] + SEA[TIDE] - SEA[DRAW] + (aloft() ? -9 : 1); A.g = clamp(A.g, lo, GMAX);
+  if (!aloft()) A.z += (heightAt(A.x, A.g) - A.z) * 0.45;
+  const v = Math.hypot(A.vx, A.vg); A.moving = v > 8 ? 1 : 0; if (Math.abs(ix) > 0.15 && A.stun <= 0) A.face = ix > 0 ? 1 : -1;
+  A.run += v * dt; A.step += v * dt; if (A.step > 5 && !aloft()) { A.step = 0; S.foot = -S.foot; if (A.z < 1) print(A.x + S.foot, A.g + S.foot * 0.6, 1); if (A.wd > 1 && A.wd < 14 && A.z < 2) burst(PK_WATER, A.x, A.g, 2, 16, 20, 0.3, 120); }
+  if (Math.hypot(A.x - TX[ti], A.g - TG[ti]) >= 1) { ti = (ti + 1) % TRN; TX[ti] = A.x; TG[ti] = A.g; }
+  // caught by the surge
+  if (A.wd > 13 && surge[xi] && vel[xi] > 0.05 && A.z < 4 && !aloft() && A.stun <= 0 && A.safe <= 0) { A.stun = S.rogue ? 3 : 1.0; A.soggy = 2.4; S.combo = 0; S.shake = 2; sfx.splash(); burst(PK_WATER, A.x, A.g - 4, 22, 50, 60, 0.7, 170); }
+}
+S.foot = 1;
+
+function sweep(c) { c.st = CW; c.t = c.t0 = S.rogue ? 11 : 11.5 - S.stage * 1.1; c.food = Math.max(0, c.food - 2); c.tgt = -1; c.z = 0; S.dunks++; S.combo = 0; sfx.swept(); burst(PK_WATER, c.x, c.g - 3, 16, 40, 50, 0.6, 170); hint(H_SWEPT, 'CHICK IN THE WATER! TOUCH IT TO RESCUE', 3.2); }
+function lose(c, taken) { c.st = CL; c.tgt = -1; sfx.lost(); say(taken ? TAKENMSG[c.i] : LOSTMSG[c.i], 3, C.RED + 2); }
+function stepChick(c, dt) {
+  const xi = clamp(c.x | 0, 0, WW - 1), st = STAGES[S.stage]; c.wd = front[xi] - c.g; if (c.eat > 0) c.eat--; c.tag = Math.max(0, c.tag - dt); const ox = c.x, og = c.g; let sp = 0, tx = c.x, tg = c.g;
+  if (c.hop > 0 || c.vz) { c.vz -= 260 * dt; c.hop += c.vz * dt; if (c.hop <= 0) { c.hop = 0; c.vz = 0; } }
+  switch (c.st) {
+    case CZ: if (!S.freeze) { c.st = CF; } break;
+    case CF: case CP: {
+      if (c.st === CP) { c.t -= dt; tx = c.px; tg = c.pg; sp = 78; if (c.t <= 0) c.st = CF; }
+      else {
+        const far = Math.hypot(A.x - c.x, A.g - c.g), hungry = c.food < st.need; let b = (ti - 14 * (c.i + 1) + TRN * 2) % TRN; tx = TX[b]; tg = TG[b];
+        // when the parent stands still the chicks bunch up around it instead of queueing
+        if (!A.moving && far < 60) { tx = A.x + (c.i - 1) * 11 - A.face * 6; tg = A.g + (c.i === 1 ? 5 : -2); }
+        if (far > 90) { tx = A.x; tg = A.g; }
+        if (c.tgt >= 0) { const f = c.tgt; if (fd.on[f] !== 3 || S.rally > 0) c.tgt = -1; else { tx = fd.x[f]; tg = fd.g[f] + 1; } }
+        c.dawdle -= dt; if (c.dawdle < 0) { c.dawdle = c.i === 1 ? rr(4, 7) : rr(7, 13); if (c.i === 1 && far < 60 && c.wd < -20) { c.eat = 50; } if (rnd() < 0.5) sfx.peep(); }
+        const d = Math.hypot(tx - c.x, tg - c.g); sp = c.eat > 0 && c.tgt < 0 ? 0 : d < 2.5 ? 0 : S.rally > 0 ? 112 : far > 46 ? 90 : 76; if (c.tgt >= 0) sp = 98; if (!hungry && c.tgt >= 0) c.tgt = -1;
+      }
+      if (c.wd > -6 && vel[xi] > 0.05 && surge[xi] && c.z < 4) { tg = c.g + 24; tx = c.x + (A.x - c.x) * 0.3; sp = Math.max(sp, 74); c.eat = 0; }   // instinct: run from the water
+      if (S.freeze && c.st === CF) { c.st = CZ; c.tgt = -1; sp = 0; }
+      if (sp > 0) { const d = Math.hypot(tx - c.x, tg - c.g) || 1, wet = c.wd > 1 && c.z < 3 ? 0.6 : 1, q = Math.min(d, sp * wet * dt); c.x += (tx - c.x) / d * q; c.g += (tg - c.g) / d * q; if (Math.abs(tx - c.x) > 1.5) c.face = tx > c.x ? 1 : -1; } else if (c.st === CF && Math.abs(A.x - c.x) > 4) c.face = A.x > c.x ? 1 : -1;
+      c.x += S.wind * 7 * dt; break; }
+    case CW: {
+      c.t -= dt; const v = vel[xi]; if (surge[xi] && v > 0) c.g += v * 0.9; else if (surge[xi]) c.g += v * (S.rogue ? 1.04 : 0.92); else c.g -= 3 * dt;      // the king tide keeps what it takes
+      c.x = clamp(c.x + Math.sin(tick / 40 + c.i * 2) * 0.12 + (S.rogue && surge[xi] ? (c.i - 1) * 0.55 + (c.i === 1 ? -0.3 : 0) : 0), 10, WW - 10); c.g = clamp(c.g, shore[xi] + SEA[TIDE] - 9, GMAX); if (c.g > front[xi] - 3 && v > 0) c.g = front[xi] - 3;
+      if ((tick & 15) === 0) { part(PK_WATER, c.x + rr(-3, 3), c.g - 4, rr(-14, 14), -26, 0.4, 130); if ((tick & 63) === 0) sfx.peep(); }
+      if (Math.abs(A.x - c.x) < 11 && Math.abs(A.g - c.g) < 10 && A.stun <= 0) { c.st = CR; c.t = 1.3; S.saves++; sfx.rescue(); points(50, c.x, c.g - 14); burst(PK_WATER, c.x, c.g - 4, 12, 36, 40, 0.5, 150); S.stop = 4; say('GOT YOU, ' + NAMES[c.i], 1.4, C.GOOD); }
+      else if (!S.rogue && (c.wd < 0.5 && !surge[xi] || c.wd < -1)) { c.st = CP; c.t = 0.5; c.px = A.x; c.pg = c.g + 14; burst(PK_WATER, c.x, c.g - 4, 10, 30, 30, 0.5, 150); }
+      else if (c.t <= 0) lose(c, 0);
+      break; }
+    case CR: { c.t -= dt; c.x = A.x - A.face * 3; c.g = A.g; c.z = A.z; c.face = A.face; if ((tick & 7) === 0) part(PK_WATER, c.x, c.g - 18, rr(-24, 24), -20, 0.35, 120); if (c.t <= 0 && A.wd < -3 && !aloft()) { c.st = CF; c.vz = 60; c.hop = 0.1; c.x -= A.face * 8; } break; }
+    case CC: break;                                                         // moved by the gull
+    case CD: { c.vz -= 150 * dt; c.z = c.z + c.vz * dt; if (c.vz < -34) c.vz = -34; const gr = heightAt(c.x, c.g); if (c.z <= gr) { c.z = gr; c.vz = 0; c.st = CF; burst(PK_SAND, c.x, c.g, 6, 20, 10, 0.3, 60); sfx.peep(); } break; }
+    case CL: return;
+  }
+  if (c.st === CF || c.st === CP || c.st === CZ) {
+    c.g = clamp(c.g, shore[xi] + SEA[TIDE] - SEA[DRAW] + 1, GMAX); c.x = clamp(c.x, 6, WW - 6); c.z += (heightAt(c.x, c.g) - c.z) * 0.4;
+    if (c.z < 4 && surge[xi] && ((vel[xi] > 0.02 && c.wd > 7) || c.wd > 13)) sweep(c);
+    for (let j = 0; j < c.i; j++) { const o = K[j]; if (o.st !== CF || c.st !== CF) continue; const dx = c.x - o.x, dg = c.g - o.g, d = Math.hypot(dx, dg); if (d < 7 && d > 0.01) { c.x += dx / d * 0.5; c.g += dg / d * 0.4; } }
+    const dm = Math.hypot(c.x - ox, c.g - og); c.moving = dm > 0.25 ? 1 : 0; c.run += dm; if (c.moving && c.z < 1 && ((c.run | 0) % 5) === 0) print(c.x, c.g, 0);
+  }
+}
+function pop(i) {
+  fd.on[i] = 3; fd.t[i] = 0; fd.vz[i] = 46; fd.z[i] = 1; A.peck = 12; S.combo = Math.min(9, S.combo + 1); S.comboT = 2.8; const v = VALUE[fd.k[i]]; S.eaten++;
+  points(v * 10 * S.combo, fd.x[i], fd.g[i] - 12); if (fd.k[i] === 2) { sfx.gold(S.combo - 1); burst(PK_GOLD, fd.x[i], fd.g[i] - 3, 14, 40, 30, 0.6, 90); S.stop = 3; } else { sfx.peck(S.combo - 1); burst(PK_SAND, fd.x[i], fd.g[i], 5, 20, 22, 0.35, 120); }
+}
+function stepFood(dt) {
+  const need = STAGES[S.stage].need;
+  for (let i = 0; i < NFOOD; i++) {
+    if (!fd.on[i]) continue; const x = fd.x[i], g = fd.g[i], w = front[x | 0] - g; fd.t[i] += dt;
+    if (fd.on[i] === 1) { if (w < -0.5) { fd.on[i] = 2; fd.t[i] = 0; } else if (fd.t[i] > 9) fd.on[i] = 0; continue; }
+    if (w > 1.5) { fd.on[i] = 0; continue; }
+    if (fd.on[i] === 2) {
+      if (fd.t[i] > (S.rogue ? 9 : 5.2)) { fd.on[i] = 0; continue; }
+      if (Math.abs(A.x + A.face * 3 - x) < 10 && Math.abs(A.g - g) < 6.5 && A.stun <= 0 && !aloft()) pop(i);
+    } else {
+      fd.z[i] = Math.max(0, fd.z[i] + fd.vz[i] * dt); fd.vz[i] -= 260 * dt; if (fd.z[i] === 0 && fd.k[i] === 0) fd.vz[i] = 34;
+      let best = -1, bd = 64, any = 0;
+      for (let j = 0; j < 3; j++) { const c = K[j]; if (c.st !== CF) { if (c.st !== CL) any = 1; continue; } if (c.food >= need) continue; any = 1; if (c.tgt >= 0 && c.tgt !== i) continue; const d = Math.hypot(c.x - x, c.g - g); if (d < 7 && fd.t[i] > 0.12) { best = -2; c.tgt = -1; c.eat = 14; c.food += VALUE[fd.k[i]]; c.tag = 1.2; fd.on[i] = 0; sfx.eat(); part(PK_GOLD, c.x, c.g - 12, 0, -20, 0.5, 0); if (c.food >= need && !S.demo) { c.food = need; c.vz = 70; c.hop = 0.1; hint(H_FULL, 'FULL! FEED THE OTHERS', 2.2); } break; } if (d < bd) { bd = d; best = j; } }
+      if (best >= 0 && S.rally <= 0) K[best].tgt = i; if (best !== -2 && (fd.t[i] > 3.2 || (!any && fd.t[i] > 0.3))) { fd.on[i] = 0; }
+    }
+  }
+  for (let i = 0; i < NBLUE; i++) { if (!bl.on[i]) continue; const x = bl.x[i], g = bl.g[i]; if (front[x | 0] > g + 3 && vel[x | 0] > 0) { bl.on[i] = 0; continue; } if (S.mode !== MD_PLAY || front[x | 0] > g) continue; hint(H_BLUE, 'BLUEBOTTLES STING. GO ROUND', 2.6);
+    if (Math.abs(A.x - x) < 7 && Math.abs(A.g - g) < 4.5 && !aloft() && A.stun <= 0 && A.safe <= 0) { A.stun = 0.55; A.safe = 1.5; S.combo = 0; sfx.sting(); burst(PK_STING, x, g - 4, 12, 40, 30, 0.5, 90); S.shake = 1.5; bl.on[i] = 0; }
+    for (let j = 0; j < 3; j++) { const c = K[j]; if (c.st === CF && Math.abs(c.x - x) < 5 && Math.abs(c.g - g) < 3.5) { c.st = CP; c.t = 1.1; c.px = c.x + (rnd() < 0.5 ? -50 : 50); c.pg = c.g + 22; c.vz = 80; c.hop = 0.1; c.tgt = -1; sfx.sting(); burst(PK_STING, x, g - 4, 10, 36, 30, 0.5, 90); bl.on[i] = 0; break; } } }
+}
+function gullTarget() {    // the nearest chick it can see; if they are all frozen, the noisy parent
+  let b = -1, bd = 1e9; if (!S.freeze) for (let j = 0; j < 3; j++) { const c = K[j]; if ((c.st !== CF && c.st !== CP)) continue; const d = Math.abs(c.x - U.tx) + Math.abs(c.g - U.tg); if (d < bd) { bd = d; b = j; } } return b;
+}
+function stepGull(dt) {
+  U.a += dt; const st = STAGES[S.stage];
+  if (U.st === 0) { if (S.mode === MD_PLAY && !S.rogue) { S.gullT -= dt; if (S.gullT <= 0) { U.st = 1; U.t = 2.7; U.x = A.x + (rnd() < 0.5 ? -200 : 200); U.g = 110; U.z = 58; U.tx = A.x; U.tg = A.g; U.who = -1; U.warn = 0; U.ang = rnd() * 6; S.gullT = st.gull * rr(0.8, 1.25); sfx.gull(); hint(H_GULL, 'GULL! HOLD FREEZE TO HIDE THE CHICKS', 3); } } return; }
+  const bonkable = aloft() && Math.abs(A.x - U.x) < 20 && Math.abs(A.g - U.g) < 13;
+  if (U.st === 1) {
+    U.t -= dt; const w = gullTarget(), ex = w >= 0 ? K[w].x : A.x, eg = w >= 0 ? K[w].g : A.g; U.who = w; U.tx += (ex - U.tx) * Math.min(1, dt * 5); U.tg += (eg - U.tg) * Math.min(1, dt * 5);
+    U.ang += dt * 2.6; const r = 20 + U.t * 14, gx = U.tx + Math.cos(U.ang) * r, gg = clamp(U.tg + Math.sin(U.ang) * r * 0.35, 96, 176); U.dir = gx > U.x ? 1 : -1; U.x += (gx - U.x) * Math.min(1, dt * 3.2); U.g += (gg - U.g) * Math.min(1, dt * 3.2); U.z += (46 - U.z) * dt * 2;
+    if (U.t < 1 && !U.warn) { U.warn = 1; tone('square', 1100, 1100, 0.07, 0.1, 0); tone('square', 1100, 1100, 0.07, 0.1, 0.12); }
+    if (U.t <= 0) { U.st = 2; U.t = 0; U.sx = U.x; U.sg = U.g; U.sz = U.z; sfx.dive(); }
+  } else if (U.st === 2) {
+    U.t += dt; const D = 0.62, e = Math.min(1, U.t / D);
+    if (e < 0.55) { const w = gullTarget(), ex = w >= 0 ? K[w].x : A.x, eg = w >= 0 ? K[w].g : A.g; U.who = w; U.tx += (ex - U.tx) * 0.2; U.tg += (eg - U.tg) * 0.2; }
+    const q = e * e; U.x = lerp(U.sx, U.tx, q); U.g = lerp(U.sg, U.tg, q); U.z = lerp(U.sz, 3, q); U.dir = U.tx > U.sx ? 1 : -1;
+    if (bonkable && U.z < 30) { bonk(); return; }
+    if (e >= 1) {
+      let hit = -1; if (!S.freeze) for (let j = 0; j < 3; j++) { const c = K[j]; if ((c.st === CF || c.st === CP) && Math.abs(c.x - U.x) < 12 && Math.abs(c.g - U.g) < 9) { hit = j; break; } }
+      if (hit >= 0) { const c = K[hit]; c.st = CC; c.t = 0; c.tgt = -1; U.st = 3; U.t = 0; U.who = hit; U.dir = c.x > WW / 2 ? 1 : -1; if (rnd() < 0.3) U.dir = -U.dir; S.shake = 1.5; S.stop = 4; sfx.gull(); burst(PK_FEATHER, U.x, U.g - 6, 6, 30, 20, 0.9, 20); hint(H_CARRY, 'FLAP INTO THE GULL!', 3); if (S.seen & H_CARRY && S.msgT <= 0) say('IT HAS ' + NAMES[hit] + '! FLAP INTO IT', 2.2, C.RED + 2); }
+      else if (Math.abs(A.x - U.x) < 13 && Math.abs(A.g - U.g) < 9 && !aloft() && A.safe <= 0) { A.stun = 0.9; S.combo = 0; S.shake = 2; S.stop = 5; sfx.thud(); burst(PK_FEATHER, A.x, A.g - 8, 10, 40, 30, 1, 20); U.st = 5; U.t = 0; }
+      else { U.st = 4; U.t = 1.7; S.stop = 5; S.shake = 2; U.z = heightAt(U.x, U.g); sfx.thud(); burst(PK_SAND, U.x, U.g, 20, 46, 40, 0.6, 130); burst(PK_FEATHER, U.x, U.g - 8, 6, 30, 26, 1.1, 20); points(50, U.x, U.g - 26); say('BEAK FULL OF SAND', 1.5, C.GOOD); }
+    }
+  } else if (U.st === 3) {
+    U.t += dt; const c = K[U.who]; U.z += (24 - U.z) * dt * 3; U.x += U.dir * (34 + U.t * 7) * dt; U.g += (118 - U.g) * dt * 0.4 + Math.sin(U.t * 3) * 0.12; c.x = U.x - U.dir * 1; c.g = U.g; c.z = U.z - 11; c.face = U.dir;
+    if ((tick & 31) === 0) sfx.peep();
+    if (bonkable) { bonk(); return; }
+    if (U.x < -20 || U.x > WW + 20 || U.t > 6.5) { lose(c, 1); U.st = 5; U.t = 0; }
+  } else if (U.st === 4) { U.t -= dt; if ((tick & 15) === 0) burst(PK_SAND, U.x, U.g, 2, 20, 20, 0.3, 120); if (U.t <= 0) { U.st = 5; U.t = 0; burst(PK_FEATHER, U.x, U.g - 8, 4, 26, 20, 1, 20); } }
+  else { U.t += dt; U.x += U.dir * (60 + U.t * 40) * dt; U.z += 40 * dt; U.g -= 8 * dt; if (U.t > 3) U.st = 0; }
+}
+function bonk() { if (U.st === 3) { const c = K[U.who]; c.st = CD; c.vz = 10; } S.bonks++; S.stop = 6; S.shake = 2.5; sfx.bonk(); points(100, U.x, U.g - U.z - 14); burst(PK_FEATHER, U.x, U.g - U.z, 16, 54, 20, 1.3, 20); burst(PK_GOLD, U.x, U.g - U.z, 8, 60, 10, 0.35, 0); say('BONK', 0.9, C.GOLD + 2); U.st = 5; U.t = 0.6; U.dir = A.x > U.x ? -1 : 1; }
+
+/* ---------- THE KING TIDE: the sea draws back, then all of it comes at once ---------- */
+function stepRogue(dt) {
+  S.rogueT += dt; const t = S.rogueT;
+  if (S.rogue === 1) {                                                      // let the last ordinary wave drain
+    let busy = 0; for (let k = 0; k < NW; k++) if (wv.on[k]) busy = 1; if (!busy || t > 9) { S.rogue = 2; S.rogueT = 0; say('THE SEA HAS GONE QUIET', 2.6); mus.on = 0; }
+  } else if (S.rogue === 2) {
+    SEA[DRAW] = 27 * smooth(0, 3, t); if (t > 1.2 && t < 3 && (tick % 15) === 0) { const x = clamp(A.x + (rnd() - 0.5) * 240, 150, 340); addFood(x, shore[x | 0] - 14 + rnd() * 26, 2); }
+    if (t > 3.6) { S.rogue = 3; S.rogueT = 0; S.rogueK = addWave(138, 6.2, 1); say('HIGH GROUND! GET ON THE ROCKS', 5.5, C.RED + 2); sfx.thunder(0); }
+  } else if (S.rogue === 3) {
+    const k = S.rogueK, p = wv.p[k]; if ((tick & 7) === 0) S.shake = Math.max(S.shake, p * 1.6); SEA[DRAW] = 27 * (1 - smooth(0.55, 1, p)); if (p > 0.6) levMax = lerp(3.4, 5.6, smooth(0.6, 1, p));
+    if (p >= 1) { S.rogue = 4; S.rogueT = 0; }
+  } else if (S.rogue === 4) { if (t < 1.6 && (tick & 3) === 0) S.shake = Math.max(S.shake, 2); if (!wv.on[S.rogueK]) { levMax = 3.4; S.rogue = 5; S.rogueT = 0; mus.on = 1; } }
+  else { let left = 0, wet = 0; for (let i = 0; i < 3; i++) { const q = K[i].st; if (q !== CL) left++; if (q === CW || q === CR || q === CC || q === CD) wet++; } if (left && !wet) stageClear(); }     // nobody is safe until they are out of the water
+}
+function stageClear() {
+  S.mode = MD_CLEAR; S.t = 0; let safe = 0; for (let i = 0; i < 3; i++) if (K[i].st !== CL) safe++; S.safe = safe; S.bonus = safe * 100 + (S.dunks === 0 ? 300 : 0); S.score += S.bonus; saveHi(); sfx.clear(); S.freeze = 0; S.msgT = 0; if (U.st === 1) U.st = 5;
+  for (let i = 0; i < 3; i++) { K[i].vz = 60 + i * 12; K[i].hop = 0.1; }
+}
+S.safe = 3;
+function startEnding() { S.mode = MD_END; S.t = 0; clearField(); SEA[TIDE] = 0; S.msgT = 0; moodTo(M_BREAK); setMusic(4); mus.on = 1; for (let i = 0; i < 3; i++) if (K[i].st === CL) { K[i].st = CF; K[i].x = A.x - 40; K[i].g = 150; K[i].z = 0; } }
+
+/* ---------- AUTOPILOT: plays the title screen, and lets tests measure the difficulty ---------- */
+const bot = { late: 0.7, guess: 1, pad: 14 };           // reaction margin (s), how well it judges a wave, how far past it runs
+function autopilot() {
+  IN.x = IN.y = IN.b = 0; const xi = A.x | 0; let danger = 0, reach = 0;
+  for (let k = 0; k < NW; k++) if (wv.on[k]) { const pk = shore[xi] + SEA[TIDE] + wv.R[k] * lapOf(k, xi) * shelter[xi], eta = (1 - wv.p[k]) / wv.v[k] + lagOf(k, xi); if (wv.p[k] >= 1 ? wv.t[k] < wv.up[k] + 0.4 : eta < (pk + 8 - A.g) / 52 + bot.late) { danger = 1; reach = Math.max(reach, lerp(shore[xi], pk, bot.guess)); } }
+  let gx = A.x, gg = A.g;
+  if (S.rogue >= 3) { gx = A.x < 250 ? 40 : 404; gg = A.x < 250 ? 124 : 130; }
+  else if (danger) gg = Math.min(GMAX, reach + bot.pad);
+  else { let b = -1, bd = 1e9; for (let i = 0; i < NFOOD; i++) if (fd.on[i] === 2) { const d = Math.hypot(fd.x[i] - A.x, (fd.g[i] - A.g) * 1.2) - VALUE[fd.k[i]] * 12; if (d < bd) { bd = d; b = i; } } if (b >= 0) { gx = fd.x[b] - A.face * 3; gg = fd.g[b]; } else gg = Math.min(GMAX, front[xi] + 16); }
+  for (let j = 0; j < 3; j++) if (K[j].st === CW && K[j].wd < 60 && !(danger && K[j].g < A.g - 40)) { gx = K[j].x; gg = K[j].g; }
+  if (U.st === 3) { gx = U.x; gg = U.g; if (Math.abs(U.x - A.x) < 34) IN.aBuf = 0.1; }
+  if (U.st === 1 && U.t < 0.7 && !danger || U.st === 2) { IN.b = 1; if (U.st === 2 && U.t > 0.3) IN.aBuf = 0.1; }
+  const dx = gx - A.x, dy = gg - A.g; if (Math.abs(dx) > 2) IN.x = clamp(dx / 6, -1, 1); if (Math.abs(dy) > 1.5) IN.y = clamp(dy / 6, -1, 1);
+}
+
+/* =============================================================================
+   UPDATE
+   ============================================================================= */
+function step(dt) {
+  tick++; S.t += dt; IN.aBuf = Math.max(0, IN.aBuf - dt);
+  if (S.stop > 0) { S.stop--; stepParts(dt); return; }
+  const st = STAGES[S.stage], play = S.mode === MD_PLAY; S.time += dt;
+  if (S.demo || BOT) autopilot(); else { IN.x = keys.right - keys.left + tin.x; IN.y = keys.down - keys.up + tin.y; IN.b = keys.b || tin.b ? 1 : 0; }
+  if (S.mode === MD_CLEAR || S.mode === MD_OVER || S.mode === MD_END) { IN.x = IN.y = IN.b = 0; }
+  // weather
+  S.wind = play && st.wind ? st.wind * (0.6 + Math.sin(tick / 160) * 0.7) * (Math.sin(tick / 900) > -0.2 ? -1 : 1) : S.wind * 0.97;
+  if (st.bolt && (play || S.mode === MD_OVER)) { S.boltT -= dt; if (S.boltT <= 0) { S.boltT = st.bolt * rr(0.6, 1.5); S.flash = 11; S.boltX = 30 + rnd() * 260; S.boltS = (rnd() * 1e6) | 0; sfx.thunder(0.35); } } if (S.flash > 0) S.flash--;
+  if (S.sweeping) { S.sweep += dt * (S.mode === MD_END ? 0.22 : 0.6); if (S.sweep >= 1) { setMood(moodNext); S.sweeping = 0; } }
+  // sea
+  const tideWant = S.mode === MD_TITLE || S.mode === MD_END ? 0 : st.tide; SEA[TIDE] += (tideWant - SEA[TIDE]) * dt * 0.5;
+  if (!S.rogue && S.mode !== MD_CLEAR) { S.waveT -= dt; if (S.waveT <= 0) { const calm = S.mode === MD_TITLE || S.mode === MD_END; S.waveN++; const big = !calm && S.waveN % st.bigN === 0; const R = calm ? rr(20, 36) : big ? st.big * rr(0.94, 1.06) : rr(st.lo, st.hi); addWave(R, 5.4, big); S.waveT = calm ? 6.4 : st.gap * rr(0.9, 1.1) * (1 - Math.min(0.18, S.time / 500)) + (big ? 1.1 : 0); if (big && play) hint(H_WAVE, 'BIG SWELL COMING. RUN FURTHER UP', 2.8); } }
+  stepSea(dt);
+  if (S.mode !== MD_END) {
+    const f = IN.b && play ? 1 : 0; if (f && !S.freeze) { sfx.hush(); } else if (!f && S.freeze) { S.rally = 1.1; sfx.call(); } S.freeze = f; S.rally = Math.max(0, S.rally - dt);
+    if (S.mode !== MD_OVER) stepAdult(dt); for (let i = 0; i < 3; i++) stepChick(K[i], dt); stepFood(dt); stepGull(dt);
+  } else stepEnding(dt);
+  if (S.comboT > 0) { S.comboT -= dt; if (S.comboT <= 0) S.combo = 0; }
+  if (play) {
+    if (S.rogue) stepRogue(dt);
+    let alive = 0, fed = 0; for (let i = 0; i < 3; i++) { const c = K[i]; if (c.st !== CL) { alive++; if (c.food >= st.need && (c.st === CF || c.st === CZ)) fed++; } }
+    if (!alive) { S.mode = MD_OVER; S.t = 0; saveHi(); mus.on = 1; setMusic(0); if (U.st === 1) U.st = 5; S.freeze = 0; }
+    else if (fed === alive && !S.rogue && S.mode === MD_PLAY) { if (S.stage === 4) { S.rogue = 1; S.rogueT = 0; } else stageClear(); }
+  }
+  if (S.demo) for (let i = 0; i < 3; i++) { if (K[i].food >= 6) K[i].food = 0; if (K[i].st === CL) { K[i].st = CF; K[i].x = -5; K[i].g = 150; } }
+  if (S.card > 0) { S.card -= dt; if (S.card <= 0 && S.lateMsg) { say(S.lateMsg, 3); S.lateMsg = ''; } }
+  if (S.msgT > 0) S.msgT -= dt;
+  for (let i = 0; i < NF; i++) if (F_t[i] > 0) { F_t[i] -= dt; F_y[i] -= 14 * dt; }
+  // spray off breaking crests
+  for (let k = 0; k < NW; k++) if (wv.on[k] && wv.p[k] > 0.6 && wv.p[k] < 1) { const n = wv.R[k] > 90 ? 5 : wv.big[k] ? 2 : (tick & 1); for (let j = 0; j < n; j++) { const x = (S.cam + rnd() * W) | 0; if (x < 0 || x >= WW || shelter[x] < 0.8 && rnd() < 0.7) continue; part(PK_FOAM, x, crestY(k, x) - wv.h[k] * wv.p[k] * 0.8, rr(-8, 8) + S.wind * 20, -rr(8, 30), 0.5, 60); } }
+  stepParts(dt); if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 5);
+  const want = S.mode === MD_TITLE ? 60 + Math.sin(tick / 700) * 60 : S.mode === MD_END ? 24 : clamp(A.x - W / 2 + A.face * 26, 0, WW - W); S.cam += (clamp(want, 0, WW - W) - S.cam) * Math.min(1, dt * (S.mode === MD_END ? 0.9 : 2.6));
+  if (tick % 6 === 0) ambience(play || S.mode === MD_OVER || S.mode === MD_CLEAR ? st.rain / 70 : 0, Math.abs(S.wind) * 0.7 + (S.rogue >= 3 && S.rogue < 5 ? 0.5 : 0), S.rogue === 2 ? S.rogueT / 3.6 * 0.5 : S.rogue === 3 ? 0.5 + wv.p[S.rogueK] * 0.8 : S.rogue === 4 ? 0.8 : 0, 0);
+  stepMusic();
+}
+/* ---------- ENDING: the light comes back, and three small birds find out what wings are for ---------- */
+const EN = { x: new Float32Array(4), y: new Float32Array(4), u: new Float32Array(4) };
+const LAUNCH = [6.2, 7.6, 9.0, 10.6];
+function stepEnding(dt) {
+  for (let i = 0; i < 4; i++) {
+    const o = i < 3 ? K[i] : A, hx = 150 + [18, 40, -6, 66][i], hg = 140 + [4, -4, 0, 6][i];
+    if (S.t < LAUNCH[i]) { const dx = hx - o.x, dg = hg - o.g, d = Math.hypot(dx, dg), q = Math.min(d, 60 * dt); if (d > 1) { o.x += dx / d * q; o.g += dg / d * q; o.face = dx > 0 ? 1 : -1; o.run += q; o.moving = 1; } else { o.moving = 0; o.face = 1; } o.z = heightAt(o.x, o.g); EN.x[i] = o.x; EN.y[i] = o.g; EN.u[i] = 0; if (i < 3) { o.st = CF; o.eat = 0; if (o.hop > 0 || o.vz) { o.vz -= 260 * dt; o.hop += o.vz * dt; if (o.hop <= 0) { o.hop = 0; o.vz = 0; } } else if (S.t > 3.4 && ((tick + i * 23) % 70) === 0) { o.vz = 52; o.hop = 0.1; sfx.peep(); } } }
+    else { if (EN.u[i] === 0) { sfx.flutter(); burst(PK_SAND, o.x, o.g, 8, 30, 14, 0.4, 60); burst(PK_FEATHER, o.x, o.g - 8, 4, 20, 10, 1, 20); } EN.u[i] = Math.min(1, EN.u[i] + dt / 7.5); const u = EN.u[i], e = u * (1.5 - 0.5 * u), tx = S.cam + 196 + [0, 7, -6, -14][i], ty = 34 + [0, 3, 4, 7][i], ax = o.x + 90, ay = o.g - 90; EN.x[i] = (1 - e) * (1 - e) * o.x + 2 * e * (1 - e) * ax + e * e * tx; EN.y[i] = (1 - e) * (1 - e) * o.g + 2 * e * (1 - e) * ay + e * e * ty + Math.sin(S.t * 5 + i * 2) * 1.5 * (1 - e); }
+  }
+}
+
+/* =============================================================================
+   DRAWING THE CAST
+   ============================================================================= */
+const G = new Float64Array(4); const ACC = 0, LAST = 1;
+let cx = 0;                                                // camera, whole pixels, set once per frame
+const isSea = c => c >= R_SEA && c < R_DRY, isDry = c => c >= R_DRY && c < R_WET, isWet = c => c >= R_WET && c < R_ROCK;
+function shadow(x, g, rx, ry, z, lv) {                       // darkens whatever is there by one ramp step, dithered
+  x = Math.round(x) - cx; g = Math.round(g - z);
+  for (let j = -ry; j <= ry; j++) for (let i = -rx; i <= rx; i++) { const sx = x + i, sy = g + j; if (sx < 0 || sx >= W || sy < HZ || sy >= H || i * i * ry * ry + j * j * rx * rx > rx * rx * ry * ry + 1 || lv <= bay(sx, sy)) continue;
+    const q = sy * W + sx, c = fb[q]; if (isDry(c)) fb[q] = c > R_DRY ? R_DRY : R_WET + 1; else if (isWet(c)) fb[q] = R_WET; else if (isSea(c)) fb[q] = c > R_SEA + 2 ? c - 2 : R_SEA; else if (c >= R_ROCK && c < R_ROCK + 6) fb[q] = R_ROCK; }
+}
+function spr(s, x, g, z, face, sub) {                         // sub = rows hidden under water
+  const d = face < 0 ? s.L : s.R, ax = face < 0 ? s.w - 1 - s.ox : s.ox, x0 = Math.round(x) - cx - ax, y0 = Math.round(g - z) - s.oy, gi = Math.round(g) + 1;
+  for (let j = 0; j < s.h; j++) { const sy = y0 + j; if (sy < 0 || sy >= H || j > s.oy - sub) continue; const r = j * s.w, w0 = sy * WW + cx;
+    for (let i = 0; i < s.w; i++) { const c = d[r + i]; if (c === NONE) continue; const sx = x0 + i; if (sx < 0 || sx >= W) continue; const q = w0 + sx; if (landI[q] && landG[q] > gi && landI[q] >= R_ROCK) continue; fb[sy * W + sx] = c; } }
+  if (sub > 0) { const y = y0 + s.oy - sub + 1, w = (s.w >> 2); for (let i = -w; i <= w; i++) { const sx = Math.round(x) - cx + i; if (sx >= 0 && sx < W && y >= HZ && y < H && ((i + (tick >> 3)) & 3)) fb[y * W + sx] = R_FOAM + 1; } }
+}
+function mirrored(s, x, g, face) {                            // reflection in the film of water left on the sand
+  const d = face < 0 ? s.L : s.R, ax = face < 0 ? s.w - 1 - s.ox : s.ox, x0 = Math.round(x) - cx - ax, gy = Math.round(g);
+  for (let j = 1; j < s.oy; j++) { const sy = gy + j; if (sy >= H) break; const r = (s.oy - j) * s.w;
+    for (let i = 0; i < s.w; i++) { const c = d[r + i]; if (c === NONE) continue; const sx = x0 + i + ((sy + (tick >> 4)) % 5 === 0 ? 1 : 0); if (sx < 0 || sx >= W || bay(sx, sy) > 10 - j * 0.3) continue; const q = sy * W + sx, u = fb[q]; if (!isWet(u) && !(u >= R_SEA + 4 && u < R_FOAM)) continue; if (isWet(u) && tick - wetT[sy * WW + sx + cx] > 260) continue;
+      fb[q] = c < 4 ? R_WET : c < 7 ? R_WET + 1 : c >= C.WHI && c < C.RED ? R_FOAM : R_WET + 1; } }
+}
+const subOf = (wd, z) => wd > 1.5 && z < 3 ? Math.min(5, 1 + wd * 0.14 | 0) : 0;
+function adultFrame() {
+  if (A.stun > 0) return SP.daze[(tick >> 3) & 1]; if (aloft()) return SP.fly[(tick >> 2) % 3]; if (A.peck > 0) return SP.peck[A.peck > 8 || A.peck < 3 ? 0 : 1];
+  if (S.mode === MD_CLEAR) return SP.cry[(tick >> 3) & 1]; if (S.freeze && !A.moving) return SP.cry[(tick >> 3) & 1]; if (A.moving) return SP.run[(A.run / 4.2 | 0) % 6]; return SP.idle[(tick % 56) < 28 ? 0 : 1];
+}
+let csz = 0;                                               // current chick size
+function chickFrame(c) {
+  const s = CS[csz]; if (c.st === CZ) return s.flat[0]; if (c.st === CW || c.st === CC || c.st === CD || c.hop > 0) return s.flap[(tick >> 3) & 1]; if (c.eat > 0) return s.eat[(c.eat >> 2) & 1 ? 0 : 1];
+  if (c.moving) return s.run[(c.run / 2.6 | 0) % 6]; return s.idle[((tick + c.i * 19) % 50) < 25 ? 0 : 1];
+}
+const zord = new Uint8Array(5), zval = new Float32Array(5);
+function drawCast() {
+  const n = NFOOD;
+  for (let i = 0; i < NBLUE; i++) if (bl.on[i] && front[bl.x[i] | 0] < bl.g[i]) { shadow(bl.x[i], bl.g[i], 5, 1, 0, 14); const x = Math.round(bl.x[i]) - cx, y = Math.round(bl.g[i]); for (let j = 0; j < 9; j++) px(x + 4 + j, y - 1 + ((Math.sin(j * 0.9 + i) * 1.4) | 0), j & 1 ? C.BLU + 1 : C.BLU); spr(BLUEB[(tick + i * 13) % 80 < 40 ? 0 : 1], bl.x[i], bl.g[i], 0, 1, 0); }
+  for (let i = 0; i < n; i++) {
+    const o = fd.on[i]; if (o < 2) continue; const x = Math.round(fd.x[i]) - cx, y = Math.round(fd.g[i]), k = fd.k[i], ph = (tick + fd.s[i]) % 40; if (x < -8 || x > W + 8) continue;
+    if (o === 2) {                                        // a blowhole: wet rim, dark mouth, the animal showing, and a bubble that swells and pops
+      if (fd.t[i] > 3.9 && (tick & 4)) continue; const a = (tick + fd.s[i]) % 28;
+      rect(x - 3, y - 1, 7, 3, R_WET); rect(x - 2, y - 2, 5, 1, R_WET + 3); rect(x - 3, y + 2, 7, 1, R_WET + 3); rect(x - 2, y - 1, 5, 2, C.OUT);
+      if (k === 2) { rect(x - 2, y - 2, 5, 2, C.GOLD + 1); rect(x - 1, y - 3, 3, 1, C.GOLD + 2); px(x - 2, y - 1, C.GOLD); px(x + 2, y - 1, C.GOLD); if (a < 14) { const q = a < 4 || a > 9 ? 1 : 3; for (let j = -q; j <= q; j++) { px(x + 4 + j, y - 7, C.GOLD + 2); px(x + 4, y - 7 + j, C.GOLD + 2); } px(x + 4, y - 7, C.WHI + 2); } }
+      else if (k === 1) { const w = (tick >> 3) + i & 1; px(x - 1 + w, y - 3, C.RED + 2); px(x - 1 + w, y - 2, C.RED + 2); px(x + w, y - 2, C.RED + 1); px(x + w, y - 1, C.RED + 2); px(x - 1, y - 1, C.RED + 1); }
+      if (k < 2) { const h = y - 4 - (ph >> 3), bx = x + (k ? 2 : 0) + (ph > 13 ? 1 : 0); if (ph < 10) { rect(bx, h + 1, 2, 2, R_FOAM + 1); } else if (ph < 28) { rect(bx, h - 1, 2, 4, R_FOAM + 1); rect(bx - 1, h, 4, 2, R_FOAM + 1); rect(bx, h, 2, 2, C.BLU + 2); } else if (ph < 32) { px(bx - 2, h - 2, R_FOAM + 1); px(bx + 3, h - 2, R_FOAM + 1); px(bx - 2, h + 2, R_FOAM + 1); px(bx + 3, h + 2, R_FOAM + 1); } }
+    } else spr(k === 2 ? FS.pipi[0] : k === 1 ? FS.worm[(tick >> 3) & 1] : FS.hop[fd.z[i] > 1 ? 0 : 1], fd.x[i], fd.g[i], fd.z[i], 1, 0);
+  }
+  // shadows and reflections go down first, then everyone back to front
+  const af = adultFrame(); csz = S.mode === MD_TITLE ? 0 : STAGES[S.stage].size; if (S.mode === MD_END) csz = 2;
+  shadow(A.x, A.g, aloft() ? 6 : 8, 2, aloft() ? heightAt(A.x, A.g) : A.z, 13); if (A.z < 2) mirrored(af, A.x, A.g, A.face);
+  for (let i = 0; i < 3; i++) { const c = K[i]; if (c.st === CL || c.st === CR || c.st === CW) continue; const w = 4 + csz; shadow(c.x, c.g, c.st === CZ ? w + 1 : w, 1, c.st === CC || c.st === CD ? 0 : c.z, 13); if (c.st !== CC && c.st !== CD && c.z < 2) mirrored(chickFrame(c), c.x, c.g, c.face); }
+  if (U.st) shadow(U.x, U.g, clamp(17 - U.z * 0.14, 9, 16) | 0, 3, heightAt(U.x, U.g), 15);
+  let m = 0; for (let i = 0; i < 5; i++) { const v = i < 3 ? (K[i].st === CL ? -1 : K[i].st === CR ? A.g + 0.1 + i * 0.1 : K[i].st === CC ? U.g + 200 : K[i].g) : i === 3 ? A.g : U.st ? U.g + (U.z > 8 ? 199 : 0) : -1; if (v < 0) continue; let j = m++; while (j > 0 && zval[j - 1] > v) { zval[j] = zval[j - 1]; zord[j] = zord[j - 1]; j--; } zval[j] = v; zord[j] = i; }
+  let stack = 0;
+  for (let q = 0; q < m; q++) { const i = zord[q];
+    if (i === 3) { if (!(A.safe > 0 && A.stun <= 0 && (tick & 4))) spr(af, A.x, A.g, A.z, A.face, subOf(A.wd, A.z)); if (A.stun > 0) for (let k = 0; k < 3; k++) { const a = tick * 0.12 + k * 2.1; px(Math.round(A.x + A.face * 6 + Math.cos(a) * 8) - cx, Math.round(A.g - A.z - 21 + Math.sin(a) * 2.5), C.GOLD + 2); } }
+    else if (i < 3) { const c = K[i]; let z = c.z + c.hop, sub = 0; if (c.st === CR) { z = A.z + 13 + stack * 7; stack++; } else if (c.st === CW) { z = Math.sin(tick / 9 + i) * 1.2; sub = c.wd > 1 ? 4 + csz : 0; } else sub = subOf(c.wd, c.z);
+      spr(chickFrame(c), c.x, c.g, z, c.face, sub); const top = Math.round(c.g - z) - CHH[csz] - 8 - (c.st === CW ? -4 : 0), sx = Math.round(c.x) - cx;
+      if (c.st === CW || c.st === CC) { if (tick & 8) spr(ICON.bang, c.x, c.g, z + CHH[csz] + 5, 1, 0); } else if (c.tag > 0 && S.mode === MD_PLAY) { rect(sx - 2, top, 5, 1, BAND[i]); rect(sx - 1, top + 1, 3, 1, BAND[i]); px(sx, top + 2, BAND[i]); } }
+    else if (i === 4) { const f = U.st === 1 ? GS.flap[(tick >> 3) & 3] : U.st === 2 ? GS.dive[0] : U.st === 3 ? GS.carry[(tick >> 3) & 1] : U.st === 4 ? GS.face[(tick >> 3) & 1] : GS.flap[(tick >> 2) & 3]; spr(f, U.x, U.g, U.st === 4 ? U.z - 1 : U.z, U.dir, 0); }
+  }
+  if ((U.st === 1 && U.t < 1.1 || U.st === 2) && (tick & 4)) { const w = U.who, x = w >= 0 ? K[w].x : A.x, g = w >= 0 ? K[w].g : A.g, h = w >= 0 ? CHH[csz] + 7 : 26; spr(ICON.bang, x, g, h, 1, 0); }
+}
+function drawParts() { for (let i = 0; i < PMAX; i++) if (P_on[i]) { const k = Math.min(3, (P_l[i] / P_m[i] * 4) | 0), x = Math.round(P_x[i]) - cx, y = Math.round(P_y[i]), c = P_RAMP[P_k[i] * 4 + k]; px(x, y, c); if (P_k[i] === PK_FEATHER && k < 3) px(x + 1, y + ((tick >> 3) & 1), C.WHI + 1); } }
+function drawRain(n) {
+  n *= 2;
+  const slant = 1 + (S.wind < 0 ? -1 : 1) * 1.4 * Math.abs(S.wind), dir = S.wind < -0.05 ? -1 : 1;
+  for (let i = 0; i < n; i++) { const v = 5.5 + hash(i) * 2.5, life = tick * v + hash(i * 7) * 5000, y = (life % (H + 10)) | 0, lane = (life / (H + 10)) | 0, x = (((hash(i * 13 + lane * 17) * (W + 60) - 30 + dir * y * 0.3 * Math.abs(slant)) | 0) + W * 2) % W; for (let j = 0; j < 4; j++) px(x - (dir * j >> 1), y - j, j < 2 ? R_SKY + 6 : R_SKY + 5); }
+  for (let i = 0; i < n >> 2; i++) { const e = (tick + i * 5) >> 3, x = (hash(e * 31 + i * 101) * W) | 0, y = 88 + ((hash(e * 57 + i * 7) * 90) | 0), f = (tick + i * 5) & 7; if (f < 4) { px(x, y - 1, R_FOAM); if (f > 1) { px(x - 1, y - 2, R_FOAM); px(x + 1, y - 2, R_FOAM); } } }
+}
+function drawBolt() { let x = S.boltX | 0, y = 0, s = S.boltS; for (let i = 0; i < 16 && y < HZ - 2; i++) { const nx = x + ((hash(s + i) - 0.5) * 16 | 0), ny = y + 3 + ((hash(s + i * 3) * 4) | 0); line(x, y, nx, ny, C.WHI + 2, i < 7 ? 2 : 1); if (hash(s + i * 7) > 0.7) line(nx, ny, nx + ((hash(s + i * 11) - 0.5) * 34 | 0), ny + 9, C.WHI + 2, 1); x = nx; y = ny; } }
+/* marram grass along the bottom edge, out of focus and faster than the beach */
+const GRASS = [[150, 26], [186, 12], [330, 30], [372, 16], [520, 34], [600, 26]];
+function drawGrass() { const o = Math.round(cx * 1.3); for (let k = 0; k < GRASS.length; k++) for (let i = 0; i < GRASS[k][1]; i++) { const h = 4 + ((hash(k * 91 + i) * 9 * Math.sin((i + 0.5) / GRASS[k][1] * Math.PI)) | 0), x = GRASS[k][0] + i * 2 - o, sw = Math.sin(tick / 34 + i * 0.7 + k) * (1 + Math.abs(S.wind)) + S.wind * 2.2 + (hash(i * 7 + k) - 0.5) * 5; if (x < -12 || x > W + 12) continue; const c = hash(i * 3 + k) > 0.6 ? C.KELP + 1 : C.KELP; for (let j = 0; j < h; j++) { const q = j / h; px(Math.round(x + sw * q * q), H - 1 - j, c); if (q < 0.5) px(Math.round(x + sw * q * q) + 1, H - 1 - j, c); } } }
+
+/* ---------- LOGO: five brush-drawn letters used as a tank the tide rises and falls in ---------- */
+const LGW = 150, LGH = 36, LG = new Uint8Array(LGW * LGH);
+{
+  target(LG, LGW, LGH); const dab = (x, y) => { for (let j = -4; j <= 4; j++) for (let i = -4; i <= 4; i++) if (i * i + j * j < 13.5) px(Math.round(x) + i, Math.round(y) + j, 1); };
+  const run = p => { for (let i = 0; i + 3 < p.length; i += 2) for (let t = 0; t <= 24; t++) dab(lerp(p[i], p[i + 2], t / 24), lerp(p[i + 1], p[i + 3], t / 24)); };
+  const S_ = o => { for (let a = -20; a >= -265; a -= 4) dab(o + 12 + Math.cos(a * Math.PI / 180) * 8, 11 + Math.sin(a * Math.PI / 180) * 6); for (let a = -85; a <= 160; a += 4) dab(o + 12 + Math.cos(a * Math.PI / 180) * 8.5, 23.5 + Math.sin(a * Math.PI / 180) * 6.5); };
+  S_(1); run([32, 6, 37, 29, 44, 12, 51, 29, 56, 6]); run([64, 30, 75, 6, 86, 30]); run([69, 22, 81, 22]); S_(92); run([124, 6, 124, 30]); run([142, 6, 142, 30]); run([124, 18, 142, 18]); target(fb, W, H);
+}
+function drawLogo(x0, y0) {
+  const lv = 19 + Math.sin(tick / 75) * 8;
+  for (let y = -1; y <= LGH; y++) for (let x = -1; x <= LGW; x++) {
+    const at = (i, j) => i >= 0 && j >= 0 && i < LGW && j < LGH && LG[j * LGW + i]; const sx = x0 + x, sy = y0 + y;
+    if (!at(x, y)) { if (at(x - 1, y) || at(x + 1, y) || at(x, y - 1) || at(x, y + 1)) px(sx, sy, C.OUT); else if (at(x - 1, y - 2) || at(x, y - 2) || at(x - 1, y - 1)) px(sx, sy, C.OUT); continue; }
+    const wl = lv + Math.sin(x / 9 + tick / 14) * 1.5 + Math.sin(x / 4.3 - tick / 21) * 0.8, d = y - wl;
+    let c; if (d < 0) c = !at(x, y - 1) || !at(x + 1, y - 1) ? C.WHI + 2 : d > -4 && (d + 4) * 4 > bay(sx, sy) ? R_WET + 3 : R_DRY + 3; else if (d < 1.6) c = R_FOAM + 1; else { const l = 5.4 - d * 0.2 + (N(nSea, x + (tick >> 3), y * 3) - 128) * 0.008 + bay(sx, sy) * 0.06; c = R_SEA + clamp(l | 0, 1, 5); if (N(lace, x - (tick >> 4), y * 2 - (tick >> 3)) < 7) c = R_FOAM; }
+    px(sx, sy, c);
+  }
+}
+
+/* ---------- HUD AND CARDS ---------- */
+function drawHUD() {
+  const st = STAGES[S.stage]; csz = st.size;
+  for (let i = 0; i < 3; i++) {
+    const c = K[i], x = 4 + i * 40, y = 3, full = c.food >= st.need, bad = c.st === CW || c.st === CC; const s = CS[csz].idle[0], lost = c.st === CL;
+    const sx = x + 8, sy = y + 15; for (let j = 0; j < s.h; j++) for (let k = 0; k < s.w; k++) { const v = s.R[j * s.w + k]; if (v !== NONE) px(sx + k - s.ox, sy + j - s.oy - (bad && (tick & 8) ? 1 : 0), lost ? C.UISH : v); }
+    text3(NAMES[i], x + 18, y + 3, lost ? C.UIDIM : BAND[i], 0); rect(x, y + 17, 34, 5, C.UISH);
+    if (lost) text3('GONE', x + 18, y + 10, C.UIDIM, 0);
+    else if (bad) { const f = c.st === CW ? c.t / c.t0 : 1 - U.t / 6.5; rect(x + 1, y + 18, Math.max(0, 32 * f) | 0, 3, tick & 8 ? C.RED + 1 : C.RED + 2); }
+    else { const w = Math.min(32, (32 * c.food / st.need) | 0); rect(x + 1, y + 18, w, 3, BAND[i]); if (w > 1) rect(x + 1, y + 18, w, 1, full ? C.WHI + 2 : BAND[i]); if (full) spr(ICON.heart, x + 26 + cx, y + 16 + ((tick >> 4) & 1), 0, 1, 0); }
+  }
+  num5(S.score, W - 4, 4, C.UI, 5);
+  if (S.combo > 1) { const x = W - 17; glyph5(88, x, 14, C.GOLD + 2, C.UISH); glyph5(48 + S.combo, x + 7, 14, C.GOLD + 2, C.UISH); rect(W - 34, 24, 30, 2, C.UISH); rect(W - 34, 24, (30 * S.comboT / 2.8) | 0, 2, C.GOLD + 1); }
+  text3('TIDE', 160, 4, C.UI, 2); glyph3(49 + S.stage, 164, 4, C.UI);
+  for (let i = 0; i < NF; i++) if (F_t[i] > 0) num3(F_v[i], Math.round(F_x[i]) - cx - 6, Math.round(F_y[i]), F_v[i] >= 100 ? C.GOLD + 2 : C.UI);
+  // chicks in trouble off screen
+  for (let i = 0; i < 3; i++) { const c = K[i], x = Math.round(c.x) - cx; if (c.st !== CL && (x < -2 || x > W + 2) && (tick & 16 || c.st === CF)) { const ex = x < 0 ? 4 : W - 5, y = clamp(Math.round(c.g) - 6, 60, 168); for (let j = 0; j < 4; j++) rect(x < 0 ? ex + j : ex - j, y - j, 1, j * 2 + 1, BAND[i]); } }
+}
+function drawMsg() { if (S.msgT > 0 && S.card <= 0.2) text(S.msg, 160, S.msgT < 0.12 ? 159 : 158, S.msgC, 1); }
+function drawCard() {
+  if (S.card <= 0) return; const st = STAGES[S.stage], t = 3.4 - S.card, dy = t < 0.25 ? Math.round((1 - t / 0.25) * 6) : 0; if (S.card < 0.15) return;
+  ink3('TIDE', 162, 138 + dy, 2); inkGlyph(49 + S.stage, 166, 138 + dy); text(st.name, 160, 147 + dy, C.UI, 1); if (t > 0.35) ink3(st.sub, 160, 159, 1);
+}
+function panel(x, y, w, h) { rect(x + 1, y, w - 2, h, C.OUT); rect(x, y + 1, w, h - 2, C.OUT); rect(x + 2, y + 1, w - 4, h - 2, C.UISH); rect(x + 1, y + 2, w - 2, h - 4, C.UISH); rect(x + 3, y + 2, w - 6, 1, C.HOOD + 1); drect(x + 2, y + h - 3, w - 4, 2, C.OUT, 8); }
+const blink = () => (tick % 60) < 38;
+const PRESS = ['PRESS ENTER', 'TAP TO START'], NEXTT = ['PRESS ENTER', 'TAP TO GO ON'];
+function drawTitle() {
+  drawLogo(85, 3); text3('ONE HOODED PLOVER VERSUS THE SEA', 160, 39, C.UI, 1); if (COVER) return; const T = touchMode ? 1 : 0;
+  if (blink()) text(T && S.best > 0 ? 'LEFT: PICK TIDE   RIGHT: START' : PRESS[T], 160, 136, C.UI, 1);
+  if (S.best > 0) { const nm = STAGES[S.pick].name, w = (nm.length + 7) * 2; ink3('TIDE', 160 - w, 149, 0); inkGlyph(49 + S.pick, 180 - w, 149); ink3(nm, 188 - w, 149, 0); for (let j = 0; j < 3; j++) { if (S.pick > 0) rect(152 - w - j, 149 + j, 1, 5 - j * 2, C.RED + 1); if (S.pick < S.best) rect(164 + w + j, 149 + j, 1, 5 - j * 2, C.RED + 1); } }
+  if (!T) ink3('ARROWS: MOVE    Z: FLAP    X: HOLD TO FREEZE    M: MUTE', 160, 159, 1); else ink3('STICK: MOVE    A: FLAP    B: HOLD TO FREEZE', 160, 159, 1);
+  if (S.hi > 0) { ink3('BEST', 158, 167, 2); inkNum(S.hi, 163, 167); }
+}
+S.pick = 0;
+const COVER = QS.has('cover');                             // ?cover hides the menu text, for taking the catalogue image
+function drawClear() {
+  const t = S.t, y = 104 + (t < 0.25 ? Math.round((1 - t / 0.25) * 10) : 0); panel(98, y, 124, 58); text('FED AND DRY', 160, y + 7, C.GOLD + 2, 1);
+  if (t > 0.5) { text3('SAFE CHICKS', 172, y + 20, C.UI, 2); glyph3(48 + S.safe, 180, y + 20, C.GOLD + 2); }
+  if (t > 0.9) { text3(S.dunks === 0 ? 'NOBODY GOT WET' : 'DUNKINGS', 172, y + 28, C.UI, 2); if (S.dunks === 0) num3(300, 180, y + 28, C.GOLD + 2); else num3(S.dunks, 180, y + 28, C.RED + 2); }
+  if (t > 1.3) { text3('BONUS', 172, y + 36, C.UI, 2); num3(S.bonus, 180, y + 36, C.GOLD + 2); } if (t > 1.8 && blink()) text3(NEXTT[touchMode ? 1 : 0], 160, y + 48, C.GOOD, 1);
+}
+function drawOver() {
+  const t = S.t, y = 100 + (t < 0.25 ? Math.round((1 - t / 0.25) * 10) : 0); panel(62, y, 196, 58); text('ALL THREE WENT ROUND THE POINT', 160, y + 7, C.RED + 2, 1); text3('THEY ARE FINE. THEY HAVE FOUND A PICNIC.', 160, y + 19, C.UI, 1);
+  text3('SCORE', 158, y + 30, C.UI, 2); num3(S.score, 163, y + 30, C.GOLD + 2); if (S.newHi) text3('NEW BEST', 200, y + 30, C.PINK, 0); if (t > 1.2 && blink()) text3(touchMode ? 'TAP TO TRY THIS TIDE AGAIN' : 'PRESS ENTER TO TRY THIS TIDE AGAIN', 160, y + 46, C.GOOD, 1);
+}
+function drawEndCast() {
+  for (let i = 3; i >= 0; i--) { const o = i < 3 ? K[i] : A, u = EN.u[i], x = EN.x[i], y = EN.y[i]; csz = 2;
+    if (u <= 0) { const f = i < 3 ? (o.hop > 0 ? CS[2].flap[(tick >> 2) & 1] : chickFrame(o)) : (S.t > 3 && S.t < 6 ? SP.cry[(tick >> 3) & 1] : adultFrame()); shadow(o.x, o.g, i < 3 ? 6 : 8, 2, o.z, 13); spr(f, o.x, o.g, o.z + (i < 3 ? o.hop : 0), o.face, 0); }
+    else if (u < 0.4) { shadow(x, o.g - u * 60, 6 - u * 8 | 0, 1, 0, 9); spr(i < 3 ? CS[2].flap[((tick + i * 5) >> 2) & 1] : SP.fly[((tick >> 2) % 3)], x, y, 0, 1, 0); } else if (u < 0.72) spr(FS.a[((tick + i * 5) >> 2) & 1], x, y, 0, 1, 0); else if (u < 1) spr(FS.b[((tick + i * 7) >> 3) & 1], x, y, 0, 1, 0); }
+}
+function drawEnding2() {
+  const t = S.t; if (t < 13) return; const y = 98 + (t < 13.3 ? Math.round((13.3 - t) * 30) : 0); panel(58, y, 204, 66); text('THE STORM WENT OUT WITH THE TIDE', 160, y + 7, C.GOLD + 2, 1); text3('PIP, DOT AND CHIP CAN FLY NOW', 160, y + 19, C.UI, 1);
+  if (t > 14.2) { text3('SCORE', 158, y + 30, C.UI, 2); num3(S.score, 163, y + 30, C.GOLD + 2); if (S.newHi && blink()) text3('NEW BEST', 200, y + 30, C.PINK, 0); } if (t > 14.8) { text3('CHICKS RESCUED', 158, y + 38, C.UI, 2); num3(S.saves, 163, y + 38, C.UI); } if (t > 15.4) { text3('GULLS BONKED', 158, y + 46, C.UI, 2); num3(S.bonks, 163, y + 46, C.UI); } if (t > 16 && blink()) text3(NEXTT[touchMode ? 1 : 0], 160, y + 56, C.GOOD, 1);
+}
+function drawRays() {                                       // light falling through the gap once the cloud opens
+  const k = S.sweeping ? S.sweep : 1; for (let r = 0; r < 4; r++) { const x0 = 226 + r * 9 - S.cam * 0.1, sl = -0.55 - r * 0.24 + r * 0.42, w = 5 + r * 1.5; for (let y = 34; y < 34 + 78 * k; y++) { const xa = x0 + (y - 34) * sl * 1.4, ww = w + (y - 34) * 0.13, lv = 5.5 * k - (y - 34) * 0.045 + Math.sin(tick / 40 + r * 2) * 0.8; for (let i = 0; i < ww; i++) { const sx = (xa + i) | 0; if (sx < 0 || sx >= W || lv <= BAYER[(((y + (tick >> 4)) & 3) << 2) | (sx & 3)]) continue; const q = y * W + sx, c = fb[q]; if (c >= R_SKY && c < R_SKY + 6) fb[q] = c + 1; else if (c >= R_SEA && c < R_SEA + 5) fb[q] = c + 1; } } }
+}
+function render() {
+  const sh = S.shake > 0.3 && !S.paused ? Math.round(S.shake) : 0; cx = clamp(Math.round(S.cam) + (sh ? (tick & 2 ? sh : -sh) : 0), 0, WW - W);
+  drawSky(cx); if (S.flash > 5) drawBolt(); drawFar(cx); drawGround(cx); drawSwell(cx); if (S.mode === MD_END) drawRays();
+  if (S.mode === MD_END) drawEndCast(); else drawCast();
+  drawParts(); const st = STAGES[S.stage]; if (st.rain && S.mode !== MD_TITLE && S.mode !== MD_END) drawRain(st.rain); else if (S.mode === MD_END && S.t < 2.5) drawRain((70 * (1 - S.t / 2.5)) | 0);
+  drawGrass();
+  if (S.rogue === 3) for (let i = 0; i < 3; i++) { const x = i === 0 ? 24 : i === 1 ? 404 : 104, g = i === 1 ? 130 : 124, sx = x - cx; if (sx > -4 && sx < W + 4) spr(ICON.arrow, x, g, 34 + ((tick >> 3) & 1) * 2, 1, 0); }
+  if (S.rogue === 3 && (tick & 8)) { const l = A.x < 250; if (l ? cx > 60 : cx < 100) { const x = l ? 6 : W - 7; for (let j = 0; j < 6; j++) rect(l ? x + j : x - j, 118 - j, 1, j * 2 + 1, C.GOLD + 1); } }
+  // a new mood sweeps in from the light side of the sky
+  if (S.sweeping) { const e = S.sweep * 440; for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const q = y * W + x, c = fb[q]; if (c >= SC && c < SC + SCN && (e - (W - x) - y * 0.35) * 0.4 > bay(x, y)) fb[q] = c + SC2 - SC; } }
+  if (S.mode === MD_TITLE) drawTitle(); else if (S.mode === MD_END) drawEnding2(); else { drawHUD(); if (S.mode === MD_CLEAR) drawClear(); else if (S.mode === MD_OVER) drawOver(); else { drawCard(); drawMsg(); } }
+  if (S.paused) { for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if ((x + y) & 1) fb[y * W + x] = C.UISH; text('PAUSED', 160, 78, C.UI, 1); text3(touchMode ? 'TAP TO CARRY ON' : 'P TO CARRY ON    M MUTE    Q TITLE', 160, 92, C.UI, 1); }
+  present(S.flash > 8 || S.flash === 5 || S.flash === 4);
+}
+
+/* =============================================================================
+   INPUT
+   ============================================================================= */
+const BOT = QS.has('bot');
+const KEYMAP = { ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right', ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down', KeyZ: 'a', Space: 'a', KeyK: 'a', KeyX: 'b', KeyJ: 'b', ShiftLeft: 'b', ShiftRight: 'b', Enter: 'start', KeyP: 'pause', Escape: 'pause', KeyM: 'mute', KeyQ: 'quit' };
+function setPaused(p) { S.paused = p ? 1 : 0; if (AC) { ambience(0, 0, 0, 1); if (p) AC.suspend(); else AC.resume(); } G[LAST] = 0; }
+function pressStart() {
+  if (S.paused) { setPaused(0); return; }
+  if (S.mode === MD_TITLE) newGame(S.pick);
+  else if (S.mode === MD_CLEAR && S.t > 0.8) { if (S.stage < 4) startStage(S.stage + 1, 0); else startEnding(); }
+  else if (S.mode === MD_OVER && S.t > 1) newGame(S.stage);
+  else if (S.mode === MD_END && S.t > 15) toTitle();
+}
+function toTitle() { S.mode = MD_TITLE; S.demo = 1; S.t = 0; S.stage = 0; S.msgT = 0; S.card = 0; S.sweeping = 0; S.flash = 0; clearField(); placeFamily(190, 128); for (let i = 0; i < 3; i++) K[i].food = 0; setMood(M_CALM); setMusic(0); mus.on = 1; S.waveT = 0.5; S.pick = Math.min(S.pick, S.best); }
+addEventListener('keydown', e => {
+  const k = KEYMAP[e.code]; if (!k || e.ctrlKey || e.metaKey || e.altKey) return; e.preventDefault(); initAudio(); if (e.repeat) return;
+  if (k === 'mute') { setMuted(!muted); return; }
+  if (k === 'pause') { if (S.mode === MD_PLAY) setPaused(!S.paused); return; }
+  if (k === 'quit') { if (S.paused) { setPaused(0); toTitle(); } return; }
+  if (k === 'start') { pressStart(); return; }
+  if (k === 'a') { if (S.mode !== MD_PLAY || S.paused) pressStart(); else IN.aBuf = 0.12; return; }
+  if (S.mode === MD_TITLE && S.best > 0) { if (k === 'left' && S.pick > 0) { S.pick--; sfx.peck(S.pick); } if (k === 'right' && S.pick < S.best) { S.pick++; sfx.peck(S.pick); } }
+  keys[k] = 1;
+});
+addEventListener('keyup', e => { const k = KEYMAP[e.code]; if (k && k in keys) keys[k] = 0; });
+addEventListener('blur', () => { keys.left = keys.right = keys.up = keys.down = keys.b = 0; tin.x = tin.y = tin.b = 0; if (S.mode === MD_PLAY && !BOT) setPaused(1); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && S.mode === MD_PLAY) setPaused(1); else if (AC && document.hidden) AC.suspend(); else if (AC && !S.paused) AC.resume(); });
+
+/* ---------- TOUCH: floating analogue stick + two buttons, drawn on small pixel canvases ---------- */
+const TU = { px: 0, py: 0, r: 44, id: -1, cx: 0, cy: 0, ax: 0, ay: 0, bx: 0, by: 0, br: 34, sy: 0, aId: -1, bId: -1 };
+function enableTouch() { if (touchMode) return; touchMode = true; $('touch').classList.add('on'); resize(); }
+const place = (el, x, y, s) => { el.style.width = el.style.height = s + 'px'; el.style.left = x - s / 2 + 'px'; el.style.top = y - s / 2 + 'px'; };
+function layoutTouch() {
+  const vw = innerWidth, vh = innerHeight, u = clamp(vh * 0.19, 54, 84); TU.r = u * 0.72; TU.br = u / 2;
+  TU.px = SAFE.l + 16 + TU.r; TU.py = vh - SAFE.b - 14 - TU.r; TU.ax = vw - SAFE.r - 14 - TU.br; TU.ay = vh - SAFE.b - 16 - TU.br * 2.1; TU.bx = TU.ax - TU.br * 2.25; TU.by = vh - SAFE.b - 10 - TU.br;
+  place($('padC'), TU.px, TU.py, TU.r * 2); place($('nubC'), TU.px, TU.py, TU.r * 0.9); place($('btnA'), TU.ax, TU.ay, u); place($('btnB'), TU.bx, TU.by, u);
+  // mute and pause live in the black gutter beside the picture when there is one, otherwise under the score
+  const gut = vw - SAFE.r - (view.x + W * view.s), roomy = gut >= 34, sx = roomy ? vw - SAFE.r - gut / 2 : vw - SAFE.r - 22, sy = roomy ? SAFE.t + 26 : view.y + 34 * view.s;
+  TU.sy = sy + 19; place($('btnP'), sx, sy, 30); place($('btnM'), sx, sy + 38, 30); const z = $('sysZone').style; z.left = sx - 28 + 'px'; z.top = sy - 24 + 'px'; z.width = '56px'; z.height = '86px'; drawTouch();
+}
+function cpx(g, x, y, w, h, c) { g.fillStyle = CORE[c]; g.fillRect(x, y, w, h); }
+function cdisc(g, cx0, cy0, r, c) { for (let y = -r; y <= r; y++) { const w = Math.floor(Math.sqrt(r * r - y * y + r * 0.6)); cpx(g, cx0 - w, cy0 + y, w * 2 + 1, 1, c); } }
+function cword(g, s, x, y, c) { for (let i = 0; i < s.length; i++) { const m = GL3[s.charCodeAt(i)]; for (let j = 0; j < 15; j++) if (m & (1 << j)) cpx(g, x + i * 4 + j % 3, y + ((j / 3) | 0), 1, 1, c); } }
+function drawTouch() {
+  let g = $('padC').getContext('2d'); g.clearRect(0, 0, 44, 44); for (let y = 0; y < 44; y++) for (let x = 0; x < 44; x++) { const d = Math.hypot(x - 21.5, y - 21.5); if (d < 21.5 && (d > 19.5 || ((x + y) & 1))) cpx(g, x, y, 1, 1, d > 19.5 ? C.UI : C.UISH); }
+  g = $('nubC').getContext('2d'); g.clearRect(0, 0, 20, 20); cdisc(g, 10, 10, 8, C.OUT); cdisc(g, 10, 10, 7, C.UI); cdisc(g, 10, 11, 5, C.CH + 3);
+  const b = (id, on, c0, c1, label, word) => { const q = $(id).getContext('2d'), o = on ? 1 : 0; q.clearRect(0, 0, 34, 34); cdisc(q, 17, 17, 15, C.OUT); cdisc(q, 17, 16 + o, 14, c0); cdisc(q, 17, 15 + o, 12, on ? C.UI : c1); const gl = GL5[label.charCodeAt(0)]; for (let i = 0; i < 35; i++) if (gl[i]) cpx(q, 15 + i % 5, 6 + ((i / 5) | 0) + o, 1, 1, C.OUT); cword(q, word, 17 - word.length * 2, 17 + o, C.OUT); };
+  b('btnA', TU.aId >= 0, C.GOLD, C.GOLD + 1, 'A', 'FLAP'); b('btnB', TU.bId >= 0, C.BLU, C.BLU + 2, 'B', 'FREEZE');
+  g = $('btnP').getContext('2d'); g.clearRect(0, 0, 16, 16); cdisc(g, 7, 7, 7, C.UISH); cpx(g, 5, 4, 2, 7, C.UI); cpx(g, 9, 4, 2, 7, C.UI);
+  g = $('btnM').getContext('2d'); g.clearRect(0, 0, 16, 16); cdisc(g, 7, 7, 7, C.UISH); cpx(g, 3, 6, 2, 3, C.UI); cpx(g, 5, 5, 1, 5, C.UI); cpx(g, 6, 4, 1, 7, C.UI); if (muted) { for (let i = 0; i < 4; i++) { cpx(g, 8 + i, 6 + i, 1, 1, C.RED + 1); cpx(g, 11 - i, 6 + i, 1, 1, C.RED + 1); } } else { cpx(g, 8, 6, 1, 3, C.UI); cpx(g, 10, 5, 1, 5, C.UI); }
+}
+function goFull(e) { if (e.pointerType !== 'touch' || document.fullscreenElement) return; const el = document.documentElement; if (el.requestFullscreen) el.requestFullscreen({ navigationUI: 'hide' }).then(() => { if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(() => {}); setTimeout(resize, 300); }).catch(() => {}); }
+function stickTo(x, y) { let dx = x - TU.cx, dy = y - TU.cy; const d = Math.hypot(dx, dy), m = TU.r * 0.72; if (d > m) { TU.cx += dx * (1 - m / d); TU.cy += dy * (1 - m / d); dx *= m / d; dy *= m / d; } const k = Math.min(d, m) / m; if (k < 0.2) tin.x = tin.y = 0; else { const g = Math.min(1, (k - 0.2) / 0.45) / (Math.hypot(dx, dy) || 1); tin.x = dx * g; tin.y = dy * g; } place($('padC'), TU.cx, TU.cy, TU.r * 2); place($('nubC'), TU.cx + dx, TU.cy + dy, TU.r * 0.9); }
+function down(e) { e.preventDefault(); initAudio(); if (e.pointerType === 'touch') { enableTouch(); goFull(e); } try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {} }
+$('padZone').addEventListener('pointerdown', e => { down(e); if (S.paused || (S.mode !== MD_PLAY && S.mode !== MD_TITLE)) { pressStart(); return; } if (S.mode === MD_TITLE && S.best > 0) { S.pick = (S.pick + 1) % (S.best + 1); sfx.peck(S.pick); return; } if (S.mode === MD_TITLE) { pressStart(); return; } TU.id = e.pointerId; TU.cx = e.clientX; TU.cy = e.clientY; stickTo(e.clientX, e.clientY); });
+$('padZone').addEventListener('pointermove', e => { if (e.pointerId === TU.id) { e.preventDefault(); stickTo(e.clientX, e.clientY); } });
+const padUp = e => { if (e.pointerId === TU.id) { TU.id = -1; tin.x = tin.y = 0; place($('padC'), TU.px, TU.py, TU.r * 2); place($('nubC'), TU.px, TU.py, TU.r * 0.9); } };
+const isA = e => Math.hypot(e.clientX - TU.ax, e.clientY - TU.ay) <= Math.hypot(e.clientX - TU.bx, e.clientY - TU.by);
+$('btnZone').addEventListener('pointerdown', e => { down(e); if (S.paused || S.mode !== MD_PLAY) { pressStart(); return; } if (isA(e)) { TU.aId = e.pointerId; IN.aBuf = 0.12; } else { TU.bId = e.pointerId; tin.b = 1; } drawTouch(); if (navigator.vibrate) try { navigator.vibrate(8); } catch (_) {} });
+const btnUp = e => { if (e.pointerId === TU.aId) TU.aId = -1; if (e.pointerId === TU.bId) { TU.bId = -1; tin.b = 0; } drawTouch(); };
+$('sysZone').addEventListener('pointerdown', e => { down(e); if (e.clientY > TU.sy) { setMuted(!muted); drawTouch(); } else if (S.mode === MD_PLAY) setPaused(!S.paused); });
+for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) { $('padZone').addEventListener(t, padUp); $('btnZone').addEventListener(t, btnUp); }
+screenC.addEventListener('pointerdown', e => { down(e); if (S.paused || S.mode !== MD_PLAY) pressStart(); });
+document.addEventListener('contextmenu', e => e.preventDefault()); document.addEventListener('gesturestart', e => e.preventDefault());
+addEventListener('resize', resize); addEventListener('orientationchange', () => setTimeout(resize, 250));
+
+/* =============================================================================
+   LOOP: fixed 60 Hz update, rAF render
+   ============================================================================= */
+function frame(now) {
+  if (!G[LAST]) G[LAST] = now; G[ACC] += Math.min(0.1, (now - G[LAST]) / 1000); G[LAST] = now; let n = 0;
+  if (S.paused) G[ACC] = 0; else while (G[ACC] >= STEP && n < 5) { step(STEP); G[ACC] -= STEP; n++; }
+  if (n === 5) G[ACC] = 0; render(); requestAnimationFrame(frame);
+}
+resize(); toTitle(); if (matchMedia('(pointer: coarse)').matches) enableTouch();
+for (let i = 0; i < 500; i++) step(STEP);                   // open on a beach that has already been lived in
+S.cam = 40;
+/* hooks for tools/pixel-lint.mjs and for tests */
+const jump = (n, sec) => { newGame(n); S.sweeping = 0; setMood(STAGES[n].mood); S.card = 0; const d = S.demo; S.demo = 0; for (let i = 0; i < sec * 60; i++) { autopilot(); step(STEP); } S.demo = d; };
+window.PIXEL = { canvas: off, palette: PAL, scenes: {
+  title: () => toTitle(), play: () => jump(0, 6), gull: () => { jump(1, 4); S.gullT = 0; }, squall: () => jump(2, 7), thunder: () => { jump(3, 9); S.boltT = 0.9; },
+  rogue: () => { jump(4, 3); for (let i = 0; i < 3; i++) K[i].food = 16; for (let i = 0; i < 60 * 17 && S.rogue < 3; i++) step(STEP); }, clear: () => { jump(0, 6); stageClear(); }, over: () => { jump(1, 3); for (let i = 0; i < 3; i++) K[i].st = CL; }, ending: () => { jump(4, 2); startEnding(); for (let i = 0; i < 420; i++) step(STEP); },
+} };
+window.SWASH = { S, A, K, U, fd, bl, wv, STAGES, step, render, jump, front, newGame, keys, IN, startEnding, setPaused, bot, vel, surge };
+if (QS.has('still')) render(); else requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
